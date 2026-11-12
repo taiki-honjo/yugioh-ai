@@ -348,7 +348,8 @@ class ContainerExecutor(unittest.TestCase):
         self.assertIn('XLA_PYTHON_CLIENT_PREALLOCATE=false', envs)
 
     def test_gpu_users_and_wait(self):
-        r = self.make()
+        r = Controller.make(self)  # temporary root: this test writes STOP and must never touch a real run directory
+        self.assertTrue(str(r.root).startswith(tempfile.gettempdir()))
         d = Path(tempfile.mkdtemp())
         r.cfg['executor']['kfd_proc'] = str(d)
         r.cfg['executor']['gpu_wait_poll_seconds'] = 0
