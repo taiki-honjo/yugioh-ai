@@ -1,0 +1,21 @@
+--- evaluation/opponent-article-basics-20261108/runtime/agent/ygoenv/ygoenv/ygopro/ygopro.cpp	2026-11-12 06:44:44.537752460 +0000
++++ experiments/artmage-autonomous-university-20261112/runtime/agent/ygoenv/ygoenv/ygopro/ygopro.cpp	2026-11-12 07:28:15.186194900 +0000
+@@ -34,6 +34,18 @@
+   });
+   REGISTER(m, YGOProEnvSpec, YGOProEnvPool)
+ 
++#ifdef ARTMAGE_TEST_HOOKS
++  m.def("test_request_win", [](int player, int reason) {
++    auto* active=ygopro::benchmark_active.load();
++    if(!active) throw std::runtime_error("No active benchmark duel");
++    active->test_request_win(uint8_t(player), uint8_t(reason));
++  });
++  m.def("test_delay_next_step", [](int ms) {
++    auto* active=ygopro::benchmark_active.load();
++    if(!active) throw std::runtime_error("No active benchmark duel");
++    active->test_delay_next_step(ms);
++  });
++#endif
+   m.def("init_module", &ygopro::init_module);
+   m.def("get_lua_error_count", []() { return ygopro::lua_error_count.load(); });
+ }

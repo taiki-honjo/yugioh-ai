@@ -1,0 +1,104 @@
+{
+ "registered_jst": "2026-11-12T18:10:15+09:00",
+ "config": "config/artmage-continuous.json",
+ "config_sha256": "003343ee759d35d0f18270a387436077084df13916e6bee29587bd4fc5430955",
+ "code": {
+  "scripts/artmage_continuous.py": "a5009ead91149843b94b76b4e5038ea6308bc1b769ad4711dee7267570db65a3",
+  "scripts/artmage_rl_backend.py": "9756ecb6ca96c662fbb6238fcf7e4d89be0b8077188ed455355ef815320f5faa",
+  "experiments/artmage-autonomous-university-20261112/build_runtime.sh": "49464a23c06dce4f858a6cf8b211fe373cb0e021c40a963c38e5ee6af624b82f",
+  "experiments/artmage-autonomous-university-20261112/code/artmage_entry.py": "8b90de69c4306f88aebd8758264cc8c688b54da3e415c736084280e1b378e44d",
+  "experiments/artmage-autonomous-university-20261112/code/artmage_pins.py": "2f499261959a29f1cd4743614110a23590b7bd00c081cc6170b08f43f0f16167",
+  "experiments/artmage-autonomous-university-20261112/code/compat/article_witness.py": "3eeacfc33d01eeb2a6e32f57920b016f83abe4123f378140d8b65605307457ac",
+  "experiments/artmage-autonomous-university-20261112/code/compat/opponent_article_bc_common.py": "f4c3903e3a4841b97f6ffb8840bb4cfa5513b5abfead9ff41fa7c785ceba6cce",
+  "experiments/artmage-autonomous-university-20261112/runtime/CMakeLists.txt": "b1fb3045c77b0e5a911d697b898d8b0d84ea84afeefcfdb409b7dccbbf09d295",
+  "experiments/artmage-autonomous-university-20261112/runtime/agent/ygoenv/ygoenv/ygopro/ygopro.h": "106ece13129bde4538c8b79c2a30e3c69c3c9afaf8ef248ed340b3393d53864e",
+  "experiments/artmage-autonomous-university-20261112/runtime/agent/ygoenv/ygoenv/ygopro/ygopro.cpp": "56a2583c0bd0c4ec0e95af35adef1b3a5ff99063211cf1265bddb04abcb89f47"
+ },
+ "models": {
+  "start": {
+   "role": "training start point (research candidate with a documented exception; fresh Adam on the first segment)",
+   "base": "experiments/artmage-rl-training-20261112/train/candidate/base.flax_model",
+   "base_sha256": "7f4ee702c09ee2d2bdf00969c7afe701a7a050b71422662802625de607c28413",
+   "head": "experiments/artmage-rl-training-20261112/train/candidate/chain-head.flax_model",
+   "head_sha256": "4f099640b98c3fd6b100889c6d4e127a01853b130b6c961a67c2c1519330599a",
+   "same_as": [
+    "experiments/artmage-rl-training-20261112/train/stopped-state"
+   ],
+   "verified": true
+  },
+  "opponent": {
+   "role": "fixed opponent during training and the evaluation reference (never updated, never replaced automatically)",
+   "base": "experiments/artmage-hand-branch-20261110/train/candidate/base.flax_model",
+   "base_sha256": "b9c7751f5c1f7179faa4911e1a52e8603e332fd9700a0f301dd4e759f8208f66",
+   "head": "experiments/artmage-hand-branch-20261110/train/candidate/chain-head.flax_model",
+   "head_sha256": "77191d5d9a9aaa65d63902c93e47c0e3274009e7a91ee1e8e8abb48fcd73c6a2",
+   "verified": true
+  }
+ },
+ "native": {
+  "path": "experiments/artmage-autonomous-university-20261112/runtime/agent/ygoenv/ygoenv/ygopro/ygopro_ygoenv.cpython-310-x86_64-linux-gnu.so",
+  "sha256": "a29eed3585fabf25efcac042f25c9b4dd4e5c90880da0c9e0c0cf3b12918a931"
+ },
+ "seeds_sha256": "aa8bba99ad6699e86542671cf47140c5f0999e478233b0171baab6fa00f05421",
+ "limits": {
+  "wall_seconds": 21600,
+  "env_decisions": 1048576,
+  "training_episodes": 8192,
+  "eval_games": 2048
+ },
+ "segment": {
+  "env_decisions": 8192,
+  "note": "doc proposal 32,768; 8,192 (~40 min on this CPU) so that a checkpoint is never more than ~40 min old"
+ },
+ "evaluation": {
+  "every_env_decisions": 32768,
+  "every_note": "doc proposal 98,304 would never be reached in 6 h at the measured ~3-4 env decisions/s on CPU",
+  "battle_pairs": 64,
+  "retention": true,
+  "min_verified_pairs": 56,
+  "best_rule": "research best = higher score rate (W + 0.5 D)/N on verified games than the current best (the start model's baseline first), with >= min_verified_pairs verified seed pairs",
+  "final_eval_reserve_seconds": 1800
+ },
+ "resources": {
+  "memory_max": "5G",
+  "swap_max": "0",
+  "cpu_quota": "300%",
+  "nice": 10,
+  "min_free_gib": 8,
+  "watchdog_seconds": 900,
+  "stop_timeout_seconds": 180,
+  "xla_flags": ""
+ },
+ "device": "cpu",
+ "training": {
+  "first_learner_seat": 0,
+  "window_min_decisions": 128,
+  "max_game_decisions": 4000,
+  "native_timeout_seconds": 30,
+  "ppo": {
+   "learning_rate": 1.5e-05,
+   "adam_eps": 1e-05,
+   "max_grad_norm": 1.0,
+   "clip_coef": 0.25,
+   "dual_clip_coef": 3.0,
+   "ent_coef": 0.01,
+   "vf_coef": 1.0,
+   "gamma": 1.0,
+   "gae_lambda": 0.95,
+   "rehearsal_lambda": 5.0,
+   "rehearsal_kl": 0.0,
+   "norm_adv": false,
+   "upgo": false,
+   "update_epochs": 1,
+   "minibatches_per_window": 4,
+   "chunk_length": 32
+  }
+ },
+ "retry": {
+  "max_retries": 2,
+  "max_consecutive_same_error": 3,
+  "wait_seconds": 60
+ },
+ "auto_adopt": false,
+ "shared_registry_update": false
+}

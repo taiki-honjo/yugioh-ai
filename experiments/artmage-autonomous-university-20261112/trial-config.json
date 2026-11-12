@@ -1,0 +1,105 @@
+{
+ "schema": "artmage-continuous/1",
+ "note": "TRIAL of the autonomous controller (technical check only; separate root, seeds and service; not part of the main run).",
+ "repo": "/home/ubuntu/Documents/Codex/2026-11-12/https-github-com-taiki-honjo-yugioh/.yugioh-ai",
+ "area": "experiments/artmage-autonomous-university-20261112",
+ "root": "experiments/artmage-autonomous-university-20261112/trial",
+ "compat_root": "/home/hatk8/projects/yugioh-ai",
+ "python": "/home/ubuntu/.local/opt/ygo-ai-univ/env310/bin/python",
+ "controller_python": "/usr/bin/python3",
+ "sandbox": {
+  "bwrap": "/usr/bin/bwrap"
+ },
+ "service": {
+  "unit": "artmage-autonomous-trial",
+  "autostart_on_login": false
+ },
+ "device": "cpu",
+ "runtime": {
+  "dir": "runtime",
+  "native_sha256": "a29eed3585fabf25efcac042f25c9b4dd4e5c90880da0c9e0c0cf3b12918a931",
+  "cards_cdb_sha256": "103c8455d379a81d7ed35986434096fe8f9eb5cb3a1c3b9c6f1e9f0aa67d0c74"
+ },
+ "models": {
+  "start": {
+   "role": "training start point (research candidate with a documented exception; fresh Adam on the first segment)",
+   "base": "experiments/artmage-rl-training-20261112/train/candidate/base.flax_model",
+   "base_sha256": "7f4ee702c09ee2d2bdf00969c7afe701a7a050b71422662802625de607c28413",
+   "head": "experiments/artmage-rl-training-20261112/train/candidate/chain-head.flax_model",
+   "head_sha256": "4f099640b98c3fd6b100889c6d4e127a01853b130b6c961a67c2c1519330599a",
+   "same_as": [
+    "experiments/artmage-rl-training-20261112/train/stopped-state"
+   ]
+  },
+  "opponent": {
+   "role": "fixed opponent during training and the evaluation reference (never updated, never replaced automatically)",
+   "base": "experiments/artmage-hand-branch-20261110/train/candidate/base.flax_model",
+   "base_sha256": "b9c7751f5c1f7179faa4911e1a52e8603e332fd9700a0f301dd4e759f8208f66",
+   "head": "experiments/artmage-hand-branch-20261110/train/candidate/chain-head.flax_model",
+   "head_sha256": "77191d5d9a9aaa65d63902c93e47c0e3274009e7a91ee1e8e8abb48fcd73c6a2"
+  }
+ },
+ "limits": {
+  "wall_seconds": 3600,
+  "env_decisions": 6144,
+  "training_episodes": 64,
+  "eval_games": 120
+ },
+ "segment": {
+  "env_decisions": 2048
+ },
+ "evaluation": {
+  "every_env_decisions": 4096,
+  "battle_pairs": 4,
+  "retention": true,
+  "min_verified_pairs": 3,
+  "best_rule": "research best = higher score rate (W + 0.5 D)/N on verified games than the current best (the start model's baseline first), with >= min_verified_pairs verified seed pairs",
+  "final_eval_reserve_seconds": 600
+ },
+ "training": {
+  "first_learner_seat": 0,
+  "window_min_decisions": 128,
+  "max_game_decisions": 4000,
+  "native_timeout_seconds": 30,
+  "ppo": {
+   "learning_rate": 1.5e-05,
+   "adam_eps": 1e-05,
+   "max_grad_norm": 1.0,
+   "clip_coef": 0.25,
+   "dual_clip_coef": 3.0,
+   "ent_coef": 0.01,
+   "vf_coef": 1.0,
+   "gamma": 1.0,
+   "gae_lambda": 0.95,
+   "rehearsal_lambda": 5.0,
+   "rehearsal_kl": 0.0,
+   "norm_adv": false,
+   "upgo": false,
+   "update_epochs": 1,
+   "minibatches_per_window": 4,
+   "chunk_length": 32
+  }
+ },
+ "seeds": {
+  "master": 9020261112
+ },
+ "resources": {
+  "memory_max": "5G",
+  "swap_max": "0",
+  "cpu_quota": "300%",
+  "nice": 10,
+  "min_free_gib": 8,
+  "watchdog_seconds": 900,
+  "stop_timeout_seconds": 180,
+  "xla_flags": ""
+ },
+ "retry": {
+  "max_retries": 2,
+  "max_consecutive_same_error": 3,
+  "wait_seconds": 60
+ },
+ "checkpoints": {
+  "keep_latest": 3
+ },
+ "auto_adopt": false
+}

@@ -1,0 +1,130 @@
+{
+ "schema": "artmage-continuous/1",
+ "note": "TRIAL of the GPU controller (technical check only; separate root, seeds and service).",
+ "repo": "/home/ubuntu/Documents/Codex/2026-11-12/https-github-com-taiki-honjo-yugioh/.yugioh-ai",
+ "area": "experiments/artmage-autonomous-university-gpu-20261112",
+ "root": "experiments/artmage-autonomous-university-gpu-20261112/trial",
+ "compat_root": "/home/hatk8/projects/yugioh-ai",
+ "python": "python3",
+ "controller_python": "/usr/bin/python3",
+ "sandbox": {
+  "bwrap": "/usr/bin/bwrap"
+ },
+ "service": {
+  "unit": "artmage-autonomous-gpu-trial",
+  "autostart_on_login": false
+ },
+ "device": "gpu",
+ "runtime": {
+  "dir": "runtime",
+  "native_name": "ygopro_ygoenv.cpython-312-x86_64-linux-gnu.so",
+  "native_sha256": "65ca84cd4dde5f0cd8bc49184d3e2509f6e468e0fcd0e436834c6541efd5b869",
+  "cards_cdb_sha256": "103c8455d379a81d7ed35986434096fe8f9eb5cb3a1c3b9c6f1e9f0aa67d0c74"
+ },
+ "models": {
+  "start": {
+   "role": "training start point (research candidate with a documented exception; fresh Adam on the first segment)",
+   "base": "experiments/artmage-rl-training-20261112/train/candidate/base.flax_model",
+   "base_sha256": "7f4ee702c09ee2d2bdf00969c7afe701a7a050b71422662802625de607c28413",
+   "head": "experiments/artmage-rl-training-20261112/train/candidate/chain-head.flax_model",
+   "head_sha256": "4f099640b98c3fd6b100889c6d4e127a01853b130b6c961a67c2c1519330599a",
+   "same_as": [
+    "experiments/artmage-rl-training-20261112/train/stopped-state"
+   ]
+  },
+  "opponent": {
+   "role": "fixed opponent during training and the evaluation reference (never updated, never replaced automatically)",
+   "base": "experiments/artmage-hand-branch-20261110/train/candidate/base.flax_model",
+   "base_sha256": "b9c7751f5c1f7179faa4911e1a52e8603e332fd9700a0f301dd4e759f8208f66",
+   "head": "experiments/artmage-hand-branch-20261110/train/candidate/chain-head.flax_model",
+   "head_sha256": "77191d5d9a9aaa65d63902c93e47c0e3274009e7a91ee1e8e8abb48fcd73c6a2"
+  }
+ },
+ "limits": {
+  "wall_seconds": 3600,
+  "env_decisions": 12288,
+  "training_episodes": 64,
+  "eval_games": 200
+ },
+ "segment": {
+  "env_decisions": 4096
+ },
+ "evaluation": {
+  "every_env_decisions": 8192,
+  "battle_pairs": 8,
+  "retention": true,
+  "min_verified_pairs": 6,
+  "best_rule": "research best = higher score rate (W + 0.5 D)/N on verified games than the current best (the start model's baseline first), with >= min_verified_pairs verified seed pairs",
+  "final_eval_reserve_seconds": 600
+ },
+ "training": {
+  "first_learner_seat": 0,
+  "window_min_decisions": 128,
+  "max_game_decisions": 4000,
+  "native_timeout_seconds": 30,
+  "ppo": {
+   "learning_rate": 1.5e-05,
+   "adam_eps": 1e-05,
+   "max_grad_norm": 1.0,
+   "clip_coef": 0.25,
+   "dual_clip_coef": 3.0,
+   "ent_coef": 0.01,
+   "vf_coef": 1.0,
+   "gamma": 1.0,
+   "gae_lambda": 0.95,
+   "rehearsal_lambda": 5.0,
+   "rehearsal_kl": 0.0,
+   "norm_adv": false,
+   "upgo": false,
+   "update_epochs": 1,
+   "minibatches_per_window": 4,
+   "chunk_length": 32
+  },
+  "verify_logit_tolerance": 0.0
+ },
+ "seeds": {
+  "master": 9020261113
+ },
+ "resources": {
+  "memory_max": "8G",
+  "swap_max": "0",
+  "cpu_quota": "100%",
+  "nice": 10,
+  "min_free_gib": 8,
+  "watchdog_seconds": 900,
+  "stop_timeout_seconds": 180,
+  "xla_flags": "",
+  "cpus": 3
+ },
+ "retry": {
+  "max_retries": 2,
+  "max_consecutive_same_error": 3,
+  "wait_seconds": 60
+ },
+ "checkpoints": {
+  "keep_latest": 3
+ },
+ "auto_adopt": false,
+ "executor": {
+  "kind": "docker",
+  "image": "rocm/jax:rocm10.1.0_ubuntu24.04_py3.12_jax_release_0.11.1",
+  "devices": [
+   "/dev/kfd",
+   "/dev/dri"
+  ],
+  "groups": [
+   993,
+   44
+  ],
+  "readonly_mounts": [
+   "/home/ubuntu/.local/opt/ygo-ai-univ"
+  ],
+  "env": {
+   "PYTHONUSERBASE": "/home/ubuntu/.local/opt/ygo-ai-univ/container-site/gpu-run/userbase",
+   "PYTHONPATH": "/home/ubuntu/Documents/Codex/2026-11-12/https-github-com-taiki-honjo-yugioh/.yugioh-ai/experiments/artmage-autonomous-university-gpu-20261112/code/stubs"
+  },
+  "kfd_proc": "/sys/class/kfd/kfd/proc",
+  "gpu_wait_poll_seconds": 60,
+  "packages": "/home/ubuntu/.local/opt/ygo-ai-univ/container-site/gpu-run/user-freeze.txt"
+ }
+}

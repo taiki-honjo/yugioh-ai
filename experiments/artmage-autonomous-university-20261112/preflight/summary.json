@@ -1,0 +1,183 @@
+{
+ "note": "Technical preflight duels with seeded uniform-random legal actions (no model, no learning); kept apart from training and evaluation records.",
+ "duels": {
+  "equivalence": 36,
+  "end_paths_hook": 5,
+  "end_paths_limits": 2,
+  "end_paths_timeout": 1,
+  "smoke": 2
+ },
+ "equivalence": {
+  "seeds": [
+   101,
+   102,
+   103,
+   104,
+   105,
+   106,
+   107,
+   108,
+   109,
+   110,
+   111,
+   112
+  ],
+  "steps": 4185,
+  "natives": {
+   "old-home": "19a60f38a3d39b61a2ee082168d5a788a1022b2eb569633816596c8b3de21294",
+   "unpatched": "ab81bf8c2150f5b951e8559e9c91313ee31cc44d3da10bf80e8d1d2829cdf666",
+   "production": "a29eed3585fabf25efcac042f25c9b4dd4e5c90880da0c9e0c0cf3b12918a931"
+  },
+  "identical_step_digests_vs_old_home": {
+   "unpatched": 12,
+   "production": 12
+  },
+  "natural_draws": 0,
+  "lua_errors": {
+   "old-home": 0,
+   "unpatched": 0,
+   "production": 0
+  },
+  "meaning": "the rebuilt natives play exactly like the home native (observations, rewards, flags) on these games; the patch changes nothing outside the end information"
+ },
+ "end_paths": {
+  "hook_native": "1ca784f3df945e0e47ac0ea5e774a69d73e2900be408dfc32f5d41ea3805983f",
+  "hook": [
+   {
+    "requested": {
+     "winner": 2,
+     "reason": 1,
+     "after": 25
+    },
+    "end": {
+     "actor": 0,
+     "reward": 0.0,
+     "terminated": true,
+     "truncated": false,
+     "termination_reason": 0,
+     "raw_winner": 2,
+     "raw_win_reason": 1
+    },
+    "live_after_release": 0
+   },
+   {
+    "requested": {
+     "winner": 2,
+     "reason": 2,
+     "after": 25
+    },
+    "end": {
+     "actor": 1,
+     "reward": 0.0,
+     "terminated": true,
+     "truncated": false,
+     "termination_reason": 0,
+     "raw_winner": 2,
+     "raw_win_reason": 2
+    },
+    "live_after_release": 0
+   },
+   {
+    "requested": {
+     "winner": 0,
+     "reason": 1,
+     "after": 25
+    },
+    "end": {
+     "actor": 0,
+     "reward": 1.0,
+     "terminated": true,
+     "truncated": false,
+     "termination_reason": 0,
+     "raw_winner": 0,
+     "raw_win_reason": 1
+    },
+    "live_after_release": 0
+   },
+   {
+    "requested": {
+     "winner": 1,
+     "reason": 1,
+     "after": 25
+    },
+    "end": {
+     "actor": 1,
+     "reward": 1.0,
+     "terminated": true,
+     "truncated": false,
+     "termination_reason": 0,
+     "raw_winner": 1,
+     "raw_win_reason": 1
+    },
+    "live_after_release": 0
+   },
+   {
+    "requested": {
+     "winner": 2,
+     "reason": 1,
+     "after": 25
+    },
+    "end": {
+     "actor": 1,
+     "reward": 0.0,
+     "terminated": true,
+     "truncated": false,
+     "termination_reason": 0,
+     "raw_winner": 2,
+     "raw_win_reason": 1
+    },
+    "live_after_release": 0
+   }
+  ],
+  "limits": [
+   {
+    "kind": "step_budget",
+    "end": {
+     "steps": 60,
+     "actor": 0,
+     "reward": 0.0,
+     "terminated": false,
+     "truncated": true,
+     "termination_reason": 1,
+     "win_reason": 1,
+     "raw_winner": -1,
+     "raw_win_reason": -1
+    },
+    "live_before_release": 0,
+    "live_after_release": 0
+   },
+   {
+    "kind": "cut_mid_game",
+    "end": null,
+    "live_before_release": 1,
+    "live_after_release": 0
+   }
+  ],
+  "timeout": [
+   {
+    "kind": "native_step_timeout",
+    "end": {
+     "steps": 31,
+     "actor": 0,
+     "reward": 0.0,
+     "terminated": true,
+     "truncated": false,
+     "termination_reason": 2,
+     "win_reason": 1,
+     "raw_winner": -1,
+     "raw_win_reason": -1
+    },
+    "live_before_release": 1,
+    "live_after_release": 0
+   }
+  ]
+ },
+ "files": {
+  "end-paths-hook.json": "aa8b64a84f0734b730363eaa50cadcadcbf938f33e4265531c3d39993ca0d2ff",
+  "end-paths-limits.json": "3e104ccb5f5db43ec0bfdbce54f92535862fa06433ea052230ffc11e83187f4b",
+  "end-paths-timeout.json": "a370d1920a613d89d255fc9250178cefea4e75e5be7e7ac55881532885fc443c",
+  "equiv-old-home.json": "df6c094dd126c6294111eea9377031b61099589f6a5251e6ab5a063c55632b02",
+  "equiv-production.json": "bf661c31a187e25edbbe36d83683b873c1740db794e9b10b7bf1f60b8c0f4ed0",
+  "equiv-unpatched.json": "4f6688a3e67d305b163ee41b7740f374654813585c002e81c5663cd19188fc0f"
+ }
+}

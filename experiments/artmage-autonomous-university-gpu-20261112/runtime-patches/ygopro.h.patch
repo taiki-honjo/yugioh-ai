@@ -1,0 +1,120 @@
+--- evaluation/opponent-article-basics-20261108/runtime/agent/ygoenv/ygoenv/ygopro/ygopro.h	2026-11-12 06:44:44.537752460 +0000
++++ experiments/artmage-autonomous-university-20261112/runtime/agent/ygoenv/ygoenv/ygopro/ygopro.h	2026-11-12 07:28:15.186041522 +0000
+@@ -1699,6 +1699,8 @@
+         "info:is_selfplay"_.Bind(Spec<int>({}, {0, 1})),
+         "info:win_reason"_.Bind(Spec<int>({}, {-1, 1})),
+         "info:termination_reason"_.Bind(Spec<int>({}, {0, 2})),
++        "info:raw_winner"_.Bind(Spec<int>({})),
++        "info:raw_win_reason"_.Bind(Spec<int>({})),
+         "info:public_chain_length"_.Bind(Spec<int>({})),
+         "info:public_chain_player"_.Bind(Spec<int>({})),
+         "info:public_chain_card_id"_.Bind(Spec<int>({})),
+@@ -1795,6 +1797,10 @@
+ 
+   PlayerId winner_;
+   uint8_t win_reason_;
++  // Raw MSG_WIN of a natural duel end (core protocol: 0 / 1 = winner, 2 = PLAYER_NONE = draw); 255 = none yet.
++  // Kept separate from winner_, which the step budget overwrites with an LP judgement.
++  uint8_t natural_winner_ = 255;
++  uint8_t natural_reason_ = 255;
+   int termination_reason_ = 0; // 0=natural/live, 1=step budget, 2=timeout
+   const bool greedy_reward_;
+ 
+@@ -2104,6 +2110,8 @@
+     eng_flag_ = 0;
+     winner_ = 255;
+     win_reason_ = 255;
++    natural_winner_ = 255;
++    natural_reason_ = 255;
+     discard_hand_ = false;
+ 
+     done_ = false;
+@@ -2361,6 +2369,13 @@
+   }
+ 
+   void step(int idx) {
++#ifdef ARTMAGE_TEST_HOOKS
++    if (test_delay_ms_ > 0) {
++      int ms = test_delay_ms_;
++      test_delay_ms_ = 0;
++      std::this_thread::sleep_for(std::chrono::milliseconds(ms));
++    }
++#endif
+     callback_(idx);
+     update_history_actions(to_play_, legal_actions_[idx]);
+ 
+@@ -2430,6 +2445,11 @@
+         reward = winner_ == ai_player_ ? base_reward : -base_reward;
+       }
+ 
++      if (winner_ != 0 && winner_ != 1) {
++        // natural draw (PLAYER_NONE): nobody won, so no seat gets a +/- reward
++        reward = 0;
++      }
++
+       if (win_reason_ == 0x01) {
+         reason = 1;
+       } else if (win_reason_ == 0x02) {
+@@ -2535,6 +2555,19 @@
+ 
+   bool duel_done() const { return done_; }
+ 
++#ifdef ARTMAGE_TEST_HOOKS
++  // Test-only (absent from the production build): ask the core to announce a result through its own win check
++  // (field::adjust_step case 1 -> MSG_WIN), exactly as Duel.Win(player, reason) from a card script does.
++  void test_request_win(uint8_t player, uint8_t reason) {
++    auto* pd = reinterpret_cast<duel*>(pduel_);
++    pd->game_field->core.win_player = player;
++    pd->game_field->core.win_reason = reason;
++  }
++  // Test-only: the next step() sleeps first, so the native step timeout path (handle_timeout) can be exercised.
++  int test_delay_ms_ = 0;
++  void test_delay_next_step(int ms) { test_delay_ms_ = ms; }
++#endif
++
+   void WriteState(State &state) {
+     float reward = ret_reward_;
+     int win_reason = ret_win_reason_;
+@@ -2544,6 +2577,8 @@
+     state["info:to_play"_] = int(to_play_);
+     state["info:is_selfplay"_] = int(play_mode_ == kSelfPlay);
+     state["info:termination_reason"_] = termination_reason_;
++    state["info:raw_winner"_] = natural_winner_ == 255 ? -1 : int(natural_winner_);
++    state["info:raw_win_reason"_] = natural_reason_ == 255 ? -1 : int(natural_reason_);
+     state["info:public_chain_length"_] = int(public_chain_.size());
+     state["info:public_chain_player"_] = public_chain_.empty() ? -1 : int(public_chain_.back()[1]);
+     int chain_cid=0;
+@@ -4318,15 +4353,20 @@
+     } else if (msg_ == MSG_WIN) {
+       auto player = read_u8();
+       auto reason = read_u8();
+-      auto& winner = players_[player];
+-      auto& loser = players_[1 - player];
++      natural_winner_ = player;
++      natural_reason_ = reason;
+ 
+       _duel_end(player, reason);
+ 
+       auto l_reason = reason_to_string(reason);
+       if (verbose_) {
+-        winner->notify("You won (" + l_reason + ").");
+-        loser->notify("You lost (" + l_reason + ").");
++        if (player == 0 || player == 1) {
++          players_[player]->notify("You won (" + l_reason + ").");
++          players_[1 - player]->notify("You lost (" + l_reason + ").");
++        } else {
++          players_[0]->notify("Draw (" + l_reason + ").");
++          players_[1]->notify("Draw (" + l_reason + ").");
++        }
+       }
+     } else if (msg_ == MSG_RETRY) {
+       throw std::runtime_error("Retry");
+@@ -5464,6 +5504,8 @@
+     State state = Allocate();
+     state["reward"_] = 0.0;
+     state["info:termination_reason"_] = 2;
++    state["info:raw_winner"_] = -1;
++    state["info:raw_win_reason"_] = -1;
+     state["info:raw_num_options"_] = 0;
+     state["info:to_play"_] = 1;
+     state["info:is_selfplay"_] = 1;

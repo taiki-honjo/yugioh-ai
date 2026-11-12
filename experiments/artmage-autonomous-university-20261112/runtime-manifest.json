@@ -1,0 +1,216 @@
+{
+ "created_jst": "2026-11-12T07:44:25+00:00",
+ "purpose": "Private Artmage runtime of the autonomous university run; the shared runtime is untouched.",
+ "sources": {
+  "core": {
+   "copied_from": "experiments/elfnotes-20261106/runtime/core",
+   "original": {
+    "files": 37,
+    "sha256": "7632ef6976e51fd0bb658df990ad473f4cd4a055a7cc2193cb88e2e9cd7071ad"
+   },
+   "private": {
+    "files": 37,
+    "sha256": "7632ef6976e51fd0bb658df990ad473f4cd4a055a7cc2193cb88e2e9cd7071ad"
+   },
+   "identical": true
+  },
+  "fmt": {
+   "copied_from": "experiments/elfnotes-20261106/runtime/fmt",
+   "original": {
+    "files": 211,
+    "sha256": "55191ee5f2faf7746408dbf7b645a934c62f9f490cd420571a5d45a5f7b3c7c2"
+   },
+   "private": {
+    "files": 211,
+    "sha256": "55191ee5f2faf7746408dbf7b645a934c62f9f490cd420571a5d45a5f7b3c7c2"
+   },
+   "identical": true
+  },
+  "sqlitecpp": {
+   "copied_from": "experiments/elfnotes-20261106/runtime/sqlitecpp",
+   "original": {
+    "files": 70,
+    "sha256": "a40c6d739c1ae6171d0025f06855aa73a264051a34641858b89adfe7c26c07ae"
+   },
+   "private": {
+    "files": 70,
+    "sha256": "a40c6d739c1ae6171d0025f06855aa73a264051a34641858b89adfe7c26c07ae"
+   },
+   "identical": true
+  },
+  "unordered-dense": {
+   "copied_from": "experiments/elfnotes-20261106/runtime/unordered-dense",
+   "original": {
+    "files": 126,
+    "sha256": "7320f94cff3f698ac179a500dabdfa6a95e7507ef4ecc38ea6231127bbed38b2"
+   },
+   "private": {
+    "files": 126,
+    "sha256": "7320f94cff3f698ac179a500dabdfa6a95e7507ef4ecc38ea6231127bbed38b2"
+   },
+   "identical": true
+  },
+  "card-scripts": {
+   "copied_from": "experiments/elfnotes-20261106/runtime/card-scripts",
+   "original": {
+    "files": 13577,
+    "sha256": "7695975a8d7b90ee6a472120fce0431593c0eff44a8dc85dde539bdcc95dd10a"
+   },
+   "private": {
+    "files": 13577,
+    "sha256": "7695975a8d7b90ee6a472120fce0431593c0eff44a8dc85dde539bdcc95dd10a"
+   },
+   "identical": true
+  }
+ },
+ "agent": {
+  "copied_from": "evaluation/opponent-article-basics-20261108/runtime/agent",
+  "note": "copied without the old native; scripts/script -> ../../card-scripts (relative)"
+ },
+ "effect_checks_h": {
+  "original": "a863a18f4c47f719f1d434f7f73c5181978fa42c2f5a0c1e58ee485b4485601c",
+  "private": "a863a18f4c47f719f1d434f7f73c5181978fa42c2f5a0c1e58ee485b4485601c"
+ },
+ "cards_cdb": {
+  "ja_original": "103c8455d379a81d7ed35986434096fe8f9eb5cb3a1c3b9c6f1e9f0aa67d0c74",
+  "ja_private": "103c8455d379a81d7ed35986434096fe8f9eb5cb3a1c3b9c6f1e9f0aa67d0c74",
+  "note": "WAL mode; the sandbox keeps only this locale directory writable (SQLite -shm/-wal index)"
+ },
+ "concurrentqueue": {
+  "source": "https://github.com/cameron314/concurrentqueue/archive/refs/tags/v1.0.3.tar.gz",
+  "tarball_sha256": "eb37336bf9ae59aca7b954db3350d9b30d1cab24b96c7676f36040aa76e915e8",
+  "headers": {
+   "LICENSE.md": "22331571e5e3dbe4c79ad715e23127bdf3beabd75052c953ddabf191ef799e14",
+   "blockingconcurrentqueue.h": "651be431098ff235efe42f22b5adbbf215900663acaef1d2f2d805aebdbd148f",
+   "concurrentqueue.h": "ff8fd643714c7dfaab27f25e20d8dbd68b965918391b99e0aaf7742f4e78919e",
+   "lightweightsemaphore.h": "87339a5956edef27439b1384ba5d079686f1622b6013405305b574b81d2df67b"
+  },
+  "why": "the home build used /usr/include/concurrentqueue (Ubuntu libconcurrentqueue-dev); not installed here"
+ },
+ "ygopro": {
+  "original_h": "ec1afef6ea3a1f725de5dab9563639ce3927d26605eaf377f852f5054521b667",
+  "private_h": "106ece13129bde4538c8b79c2a30e3c69c3c9afaf8ef248ed340b3393d53864e",
+  "original_cpp": "35bee75447230682d8a08299bbe377b647f525a44b8f6b006866783bb0d798fd",
+  "private_cpp": "56a2583c0bd0c4ec0e95af35adef1b3a5ff99063211cf1265bddb04abcb89f47",
+  "patches": {
+   "ygopro.cpp.patch": "a8205252df1b80795fed6771bcd29237351fa6d3e95061c89fdd44fc22b80ed0",
+   "ygopro.h.patch": "b9609c6d8e72074420c6b22fab46aee7855ca3b89f1774d01223871105b53c38"
+  },
+  "changes": [
+   "natural draw (MSG_WIN winner PLAYER_NONE = 2, or any non-0/1 winner): reward 0 for every seat (was -1 for the last actor)",
+   "MSG_WIN never indexes players_[] with PLAYER_NONE (verbose notify only for 0/1)",
+   "info:raw_winner / info:raw_win_reason = the raw MSG_WIN values of a natural end, -1 when there is none (live, step budget, native timeout dummy state); written before the terminal early return",
+   "observation arrays, vocabulary and dimensions unchanged",
+   "test hooks (test_request_win, test_delay_next_step) only under -DARTMAGE_TEST_HOOKS; the production build is byte-identical with and without the hook source"
+  ]
+ },
+ "cmake": {
+  "private": "b1fb3045c77b0e5a911d697b898d8b0d84ea84afeefcfdb409b7dccbbf09d295",
+  "note": "self-contained: builds ocgcore / SQLiteCpp / fmt from the copies"
+ },
+ "natives": {
+  "production": {
+   "path": "experiments/artmage-autonomous-university-20261112/runtime/agent/ygoenv/ygoenv/ygopro/ygopro_ygoenv.cpython-310-x86_64-linux-gnu.so",
+   "sha256": "a29eed3585fabf25efcac042f25c9b4dd4e5c90880da0c9e0c0cf3b12918a931",
+   "used_by": "the run"
+  },
+  "testhooks": {
+   "sha256": "1ca784f3df945e0e47ac0ea5e774a69d73e2900be408dfc32f5d41ea3805983f",
+   "used_by": "end-path preflight only"
+  },
+  "unpatched_rebuild": {
+   "sha256": "ab81bf8c2150f5b951e8559e9c91313ee31cc44d3da10bf80e8d1d2829cdf666",
+   "used_by": "equivalence preflight only"
+  },
+  "old_home": {
+   "path": "evaluation/opponent-article-basics-20261108/runtime/agent/ygoenv/ygoenv/ygopro/ygopro_ygoenv.cpython-310-x86_64-linux-gnu.so",
+   "sha256": "19a60f38a3d39b61a2ee082168d5a788a1022b2eb569633816596c8b3de21294",
+   "used_by": "equivalence preflight only (glog 0.5 + liblua5.4.so.0 shims)"
+  }
+ },
+ "toolchain": {
+  "builder": "build_runtime.sh",
+  "env": "/home/ubuntu/.local/opt/ygo-ai-univ/env310",
+  "compiler": "conda-forge gcc/g++ 11.4.0",
+  "why_gcc11": "GCC 13 rejects an ambiguous brace initialisation in ygoenv/core/spec.h; the home build used Ubuntu 22.04 GCC 11",
+  "conda": {
+   "python": "3.10.22",
+   "cmake": "4.4.5",
+   "ninja": "1.13.2",
+   "pybind11": "3.1.0",
+   "lua": "5.4.8",
+   "glog": "0.7.1",
+   "gflags": "2.3.1",
+   "sqlite": "3.54.1",
+   "libunwind": "1.8.3"
+  },
+  "pip": [
+   "absl-py==2.5.1",
+   "attrs==26.1.0",
+   "chex==0.1.86",
+   "cloudpickle==3.1.2",
+   "decorator==5.3.1",
+   "distrax==0.1.5",
+   "dm-env==1.6",
+   "dm-tree==0.1.10",
+   "docstring_parser==0.16",
+   "etils==1.7.0",
+   "Farama-Notifications==0.0.6",
+   "filelock==3.32.3",
+   "flax==0.8.4",
+   "fsspec==2026.9.0",
+   "gast==0.7.0",
+   "gym==0.26.2",
+   "gym-notices==0.1.0",
+   "gymnasium==0.29.1",
+   "importlib_resources==7.1.0",
+   "jax==0.4.28",
+   "jaxlib==0.4.28",
+   "Jinja2==3.1.6",
+   "markdown-it-py==4.2.0",
+   "MarkupSafe==3.0.3",
+   "mdurl==0.1.2",
+   "ml-dtypes==0.3.2",
+   "mpmath==1.3.0",
+   "msgpack==1.2.4",
+   "nest-asyncio==1.6.0",
+   "networkx==3.4.2",
+   "numpy==1.26.4",
+   "opt_einsum==3.4.0",
+   "optax==0.2.2",
+   "optree==0.11.0",
+   "orbax-checkpoint==0.5.14",
+   "packaging",
+   "@",
+   "file:///home/conda/feedstock_root/build_artifacts/bld/rattler-build_packaging_1785888127/work",
+   "pandas==2.2.2",
+   "protobuf==7.36.2",
+   "pybind11",
+   "@",
+   "file:///home/conda/feedstock_root/build_artifacts/bld/rattler-build_pybind11_1786200320/work",
+   "pybind11-global",
+   "@",
+   "file:///home/conda/feedstock_root/build_artifacts/bld/rattler-build_pybind11-global_1786200320/work",
+   "Pygments==2.21.0",
+   "python-dateutil==3.0.0",
+   "pytz==2026.5",
+   "PyYAML==6.0.3",
+   "rich==13.7.1",
+   "scipy==1.12.0",
+   "shtab==1.13.0",
+   "six==1.17.0",
+   "sympy==1.14.0",
+   "tensorboardX==2.6.2.2",
+   "tensorflow-probability==0.24.0",
+   "tensorstore==0.1.60",
+   "toolz==1.2.0",
+   "torch==2.3.1+cpu",
+   "tqdm==4.66.4",
+   "typing_extensions==4.16.0",
+   "tyro==0.8.5",
+   "tzdata==2026.5",
+   "wrapt==2.5.1",
+   "zipp==4.1.2"
+  ]
+ }
+}

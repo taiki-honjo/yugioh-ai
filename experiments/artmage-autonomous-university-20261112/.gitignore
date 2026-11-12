@@ -1,0 +1,30 @@
+# Private build copy and generated run data stay local (weights and bulk logs are never pushed per segment).
+/runtime/
+/reference/
+/tmp/
+/checkpoints/
+/jobs/
+/logs/
+/trial/
+/trial-runs/
+/preflight/*.json
+!/preflight/summary.json
+/preflight/*.log
+*.lock
+.lock
+STOP.tmp
+*.tmp
+# Live run state (changes while the service runs; the fixed records are registration.json and seeds.json)
+/STOP
+/state.json
+/STATUS.md
+/config.json
+/latest.json
+/best.json
+/eval-games.jsonl
+/launches.jsonl
+/pruned.jsonl
+# Large or bulky check outputs (arrays, container logs)
+/preflight/**/*.npz
+/preflight/**/*.npy
+/preflight/container-*/
