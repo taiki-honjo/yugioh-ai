@@ -1,0 +1,49 @@
+{
+ "n": 1,
+ "time_jst": "2026-11-12T20:07:36+09:00",
+ "reason": "user request (2026-11-12 20:08 JST): run for 24 hours instead of 6; decision, episode and evaluation caps raised so that the 24 h wall time is the binding limit",
+ "requested_by": "user",
+ "changes": [
+  {
+   "key": "limits.env_decisions",
+   "old": 1048576,
+   "new": 4194304
+  },
+  {
+   "key": "limits.eval_games",
+   "old": 2048,
+   "new": 4096
+  },
+  {
+   "key": "limits.training_episodes",
+   "old": 8192,
+   "new": 16384
+  },
+  {
+   "key": "limits.wall_seconds",
+   "old": 21600,
+   "new": 86400
+  }
+ ],
+ "config": "config/artmage-continuous-gpu.json",
+ "old_config_sha256": "150f2ad253618189a78a3ab2aa96dadd13c1ce9252acf817e537f336107f19ba",
+ "new_config_sha256": "c22876537e49d1ea2d81c683562a5a7f47f00f168e410113855293bb5d994c07",
+ "old_seeds_sha256": "aa8bba99ad6699e86542671cf47140c5f0999e478233b0171baab6fa00f05421",
+ "new_seeds_sha256": "65c3571dacc7891e8e0c4c14e8ab84f56ada72f63c806b5efe17eba6b6095c6a",
+ "state_at_amendment": {
+  "phase": "stopped",
+  "stop_reason": "stop_requested",
+  "accumulated_seconds": 1065.5140447616577,
+  "consumed": {
+   "env_decisions": 22771,
+   "learner_decisions": 10940,
+   "frozen_decisions": 11831,
+   "training_episodes": 59,
+   "eval_games": 141,
+   "lost_env_decisions": 0
+  },
+  "next_episode_index": 59
+ },
+ "latest": "000022771-j0002",
+ "continues": "from the latest verified checkpoint with the same counters, seed position and accumulated running time"
+}

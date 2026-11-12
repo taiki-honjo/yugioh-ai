@@ -41,10 +41,10 @@
   }
  },
  "limits": {
-  "wall_seconds": 21600,
-  "env_decisions": 1048576,
-  "training_episodes": 8192,
-  "eval_games": 2048
+  "wall_seconds": 86400,
+  "env_decisions": 4194304,
+  "training_episodes": 16384,
+  "eval_games": 4096
  },
  "segment": {
   "env_decisions": 32768

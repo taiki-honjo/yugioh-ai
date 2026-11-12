@@ -1,7 +1,7 @@
 {
  "registered_jst": "2026-11-12T19:44:46+09:00",
  "config": "config/artmage-continuous-gpu.json",
- "config_sha256": "150f2ad253618189a78a3ab2aa96dadd13c1ce9252acf817e537f336107f19ba",
+ "config_sha256": "c22876537e49d1ea2d81c683562a5a7f47f00f168e410113855293bb5d994c07",
  "code": {
   "scripts/artmage_continuous_v2.py": "87ed45ea2c0343e7675d0100b1dfd750cbab6ff444cfd2918f319e6d169e3448",
   "scripts/artmage_rl_backend_v2.py": "c860d703e6a44140c80d73aa40c3b02aa7e1f6384327e9862397f5a713fed8a3",
@@ -40,12 +40,12 @@
   "path": "experiments/artmage-autonomous-university-gpu-20261112/runtime/agent/ygoenv/ygoenv/ygopro/ygopro_ygoenv.cpython-312-x86_64-linux-gnu.so",
   "sha256": "65ca84cd4dde5f0cd8bc49184d3e2509f6e468e0fcd0e436834c6541efd5b869"
  },
- "seeds_sha256": "aa8bba99ad6699e86542671cf47140c5f0999e478233b0171baab6fa00f05421",
+ "seeds_sha256": "65c3571dacc7891e8e0c4c14e8ab84f56ada72f63c806b5efe17eba6b6095c6a",
  "limits": {
-  "wall_seconds": 21600,
-  "env_decisions": 1048576,
-  "training_episodes": 8192,
-  "eval_games": 2048
+  "wall_seconds": 86400,
+  "env_decisions": 4194304,
+  "training_episodes": 16384,
+  "eval_games": 4096
  },
  "segment": {
   "env_decisions": 32768
@@ -101,5 +101,13 @@
   "wait_seconds": 60
  },
  "auto_adopt": false,
- "shared_registry_update": false
+ "shared_registry_update": false,
+ "amendments": [
+  {
+   "n": 1,
+   "file": "amendment-1.json",
+   "sha256": "aa77b5311102ef2939d454c6cfe8e8380d239e598cea2a9570e6bd4518945bda",
+   "time_jst": "2026-11-12T20:07:36+09:00"
+  }
+ ]
 }

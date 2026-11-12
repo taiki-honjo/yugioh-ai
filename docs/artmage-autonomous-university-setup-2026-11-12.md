@@ -177,3 +177,10 @@ python3 scripts/artmage.py status
 python3 scripts/artmage.py stop
 python3 scripts/artmage.py resume
 ```
+
+### 変更1：24時間運転（2026-11-12 20:07）
+
+ユーザーの依頼で、GPU版の運転時間を6時間から24時間に変えた。判断数（約26/秒では約11時間で1,048,576に達する）と評価対局
+（98,304判断ごとの評価では約15時間で2,048に達する）が先に尽きないよう、判断数4,194,304・学習対局16,384・評価対局4,096に上げた。
+通常停止（`000022771-j0002`）→ 設定変更 → `scripts/artmage_amend.py` で記録（`amendment-1.json`、元の登録は `registration.v0.json`）
+→ 再開。seedは登録時の規則で8,192→16,384に延長し、既存の8,192個と評価seedは不変。見込みは約200万環境判断、定期評価20回程度。

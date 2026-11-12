@@ -367,5 +367,37 @@ class ContainerExecutor(unittest.TestCase):
         self.assertEqual(r.wait_for_gpu(s, final=True), 'wall_limit')
 
 
+class Amendment(unittest.TestCase):
+    def setUp(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location('artmage_amend_t', REPO / 'scripts/artmage_amend.py')
+        self.A = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.A)
+
+    def seeds(self):
+        return dict(master=7, rule='r', evaluation=[1, 2], training=[11, 12, 13], ppo_seed=5, rehearsal_seed=6, walked=dict(training=3),
+                    exclusion=dict(sha256='x'))
+
+    def test_only_limits_may_change(self):
+        cfg = json.loads((REPO / 'config/artmage-continuous-gpu.json').read_text())
+        new = json.loads(json.dumps(cfg))
+        new['limits']['wall_seconds'] += 1
+        self.assertEqual(self.A.plan(cfg, new, self.seeds(), self.seeds())[1], [])
+        new['training']['window_min_decisions'] = 1
+        self.assertEqual(self.A.plan(cfg, new, self.seeds(), self.seeds())[1], ['training.window_min_decisions'])
+
+    def test_extension_keeps_the_prefix_and_other_seeds(self):
+        old = self.seeds()
+        new = self.A.extend_training(old, 10, past={99})
+        self.assertEqual(new['training'][:3], old['training'])
+        self.assertEqual(len(set(new['training'])), 10)
+        self.assertFalse(set(new['training'][3:]) & ({99} | set(old['evaluation'])))
+        self.assertEqual(self.A.plan({}, {}, old, new)[1], [])
+        bad = dict(new, evaluation=[3])
+        self.assertIn('seeds.evaluation would change', self.A.plan({}, {}, old, bad)[1])
+        shrunk = dict(old, training=old['training'][:2])
+        self.assertIn('training seed list would shrink', self.A.plan({}, {}, old, shrunk)[1])
+
+
 if __name__ == '__main__':
     unittest.main()

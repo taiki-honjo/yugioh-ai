@@ -42,6 +42,23 @@ python3 scripts/artmage.py stop --now
 python3 scripts/artmage.py resume
 ```
 
+## 上限の変更（記録つき）
+
+上限は運転中には変えない。変える場合は、通常停止 → 設定ファイルの `limits` を編集 → `scripts/artmage_amend.py` → 再開。
+`limits` 以外が変わっていれば拒否する。`amendment-N.json` に変更前後の設定ハッシュ・差分・理由・その時点の消費量を残し、
+元の登録は `registration.v0.json` に保存する。学習対局の上限を増やした場合のseedは、登録時の生成規則と除外集合で続きを作り、
+既存の列は先頭にそのまま残る。
+
+```bash
+python3 scripts/artmage.py stop
+python3 scripts/artmage_amend.py --dry-run --reason "変更理由"
+python3 scripts/artmage_amend.py --reason "変更理由"
+python3 scripts/artmage.py resume
+```
+
+変更1（2026-11-12 20:07）：ユーザーの依頼で運転時間を6時間→24時間。24時間が実際の上限になるよう、判断数1,048,576→4,194,304、
+学習対局8,192→16,384、評価対局2,048→4,096。`000022771-j0002`（22,771判断、0.30時間）から再開した。
+
 `--config` を付ければ別の設定を指定できる（例：CPU版の状態は `python3 scripts/artmage.py status --config config/artmage-continuous.json`）。
 
 エンジンを使わないテスト：`~/.local/opt/ygo-ai-univ/env310/bin/python -B -m unittest tests.test_artmage_continuous_v2`
