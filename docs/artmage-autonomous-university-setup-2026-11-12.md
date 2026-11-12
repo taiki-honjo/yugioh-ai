@@ -166,3 +166,14 @@ pipのJAX 0.9.2（ROCm 7.2.3）では逆伝播がGPUカーネルで落ちたが�
 
 切り替え時は、CPU版を通常停止する（検証済みcheckpointと記録は残り、v1で再開も可能）。GPU版はCPU版の続きではなく、
 同じ開始点からの別の運転として扱う。
+
+### 開始後（2026-11-12 19:49）
+
+CPU版を通常停止（latest `000012430-j0003`、12,430判断・380更新）し、GPU版を開始した。GPU版の基準評価は68勝60敗0分・展開12/13で、
+CPU版の基準評価と完全に一致。学習は約27判断/秒。基本線をGPU版とし、日常の操作は短い入口で行う：
+
+```bash
+python3 scripts/artmage.py status
+python3 scripts/artmage.py stop
+python3 scripts/artmage.py resume
+```

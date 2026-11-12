@@ -30,13 +30,18 @@ AMDの `rocm/jax` コンテナでGPU（Radeon 8060S, gfx1151）実行する運�
 
 ## コマンド
 
+基本線はGPU版。`scripts/artmage.py` は `artmage_continuous_v2.py` にGPUの設定を付けて呼ぶだけの入口
+（登録済みのコードは変えない）。
+
 ```bash
 cd /home/ubuntu/Documents/Codex/2026-11-12/https-github-com-taiki-honjo-yugioh/.yugioh-ai
-python3 scripts/artmage_continuous_v2.py status --config config/artmage-continuous-gpu.json
-python3 scripts/artmage_continuous_v2.py start --config config/artmage-continuous-gpu.json
-python3 scripts/artmage_continuous_v2.py stop --config config/artmage-continuous-gpu.json
-python3 scripts/artmage_continuous_v2.py stop --now --config config/artmage-continuous-gpu.json
-python3 scripts/artmage_continuous_v2.py resume --config config/artmage-continuous-gpu.json
+python3 scripts/artmage.py status
+python3 scripts/artmage.py start
+python3 scripts/artmage.py stop
+python3 scripts/artmage.py stop --now
+python3 scripts/artmage.py resume
 ```
+
+`--config` を付ければ別の設定を指定できる（例：CPU版の状態は `python3 scripts/artmage.py status --config config/artmage-continuous.json`）。
 
 エンジンを使わないテスト：`~/.local/opt/ygo-ai-univ/env310/bin/python -B -m unittest tests.test_artmage_continuous_v2`

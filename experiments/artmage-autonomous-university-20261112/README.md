@@ -6,6 +6,9 @@
 この領域は今回専用。旧Artmage記録・Elfnotes本番・共通レジストリ・共有runtimeは読み取りだけで、変更しない。
 学習ループからLLM・APIは呼ばない。本番採用・共通レジストリ更新は行わない（研究用bestは本番モデルではない）。
 
+**現在の基本線はGPU版**（`../artmage-autonomous-university-gpu-20261112/`、操作は `python3 scripts/artmage.py status` など）。
+このCPU版の運転は2026-11-12 19:49に通常停止した（latest `000012430-j0003`、12,430判断・380更新）。下のコマンドで再開もできる。
+
 ## 構成
 
 | 場所 | 内容 |
