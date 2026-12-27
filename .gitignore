@@ -141,3 +141,5 @@ Thumbs.db
 /duel_arena/card_images/
 /duel_arena/training-games/
 /duel_arena/.tmp/
+/duel_arena/snapshots/
+*.snapshot
