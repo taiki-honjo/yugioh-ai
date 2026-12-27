@@ -1,0 +1,16 @@
+{
+ "source": "github.com/mycard/ygopro-database locales/ja-JP",
+ "fetched_at": "2026-12-22T13:17:42+00:00",
+ "cards": 15250,
+ "cards.cdb_commit": {
+  "sha": "59b02cc7e0f06cb4ef2d443ac00cbcbc28313b18",
+  "date": "2026-11-26T00:10:31Z"
+ },
+ "cards.cdb_sha256": "5516104a56600288c82d9835c73f398c26201738eba03ab276e84203f577e972",
+ "strings.conf_commit": {
+  "sha": "25b530b0245868aacf2ea0908cbee98191db510b",
+  "date": "2026-11-16T02:22:17Z"
+ },
+ "strings.conf_sha256": "f5cc581b06e69ce86df722cafb0cf1efdaa6eb5cf2c5e0fd8b0a01d179a01166",
+ "not_in_engine_db": 111
+}

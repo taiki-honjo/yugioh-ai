@@ -1,0 +1,295 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Yu-Gi-Oh! AI Duel Arena — 対戦 &amp; 局面検討ビューア</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-left">
+      <div class="brand">
+        <span class="brand-badge">YGO AI</span>
+        <span class="brand-title">Duel Arena</span>
+      </div>
+      <span class="mode-pill" id="modeBadge">-</span>
+      <div class="status-pill" id="duelStatusBadge">準備中...</div>
+      <div class="seed-pill" id="seedBadge">Seed: 非公開</div>
+    </div>
+    <div class="topbar-controls">
+      <button class="btn btn-primary" id="btnNewGame">新規対局</button>
+      <button class="btn" id="btnUndo" title="1判断前の盤面へ戻る（検討/終局後）">◀ 1判断戻る</button>
+      <button class="btn hidden" id="btnNext" title="記録された次の判断へ進む（検討/終局後）">1判断進む ▶</button>
+      <button class="btn" id="btnAiStep" title="AIの推奨手で1判断進める">AI 1判断</button>
+      <button class="btn btn-accent" id="btnAutoPlay" title="AIの手番を自動進行（観戦時は連続再生）">▶ AI自動進行</button>
+      <label class="toggle-chip" id="hintToggleWrap" title="AIの参考評価・候補手（選択傾向）を表示する">
+        <input type="checkbox" id="chkShowHint" checked />
+        <span>ヒント</span>
+      </label>
+      <button class="btn btn-chain-on" id="btnChainToggle" type="button" title="OFF：チェーンが無い時の確認（召喚成功時など）を自動でスキップ。チェーン中（自分の効果に重ねる・相手の効果に返す）とフェイズの区切りは常に確認します">チェーン: ON</button>
+      <button class="btn hidden" id="btnAiPause" type="button" title="相手AIの手番を一時停止して、盤面やログをゆっくり確認できます">⏸ 相手AI一時停止</button>
+      <button class="btn btn-danger hidden" id="btnSurrender" type="button" title="降参して対局を終了（負けとして記録され、相手の手札などが公開されます）">降参</button>
+      <button class="btn btn-warn hidden" id="btnEnterReview" title="検討モードへ切り替え（巻き戻し・分岐・相手公開・保存を解放。元の非公開対戦には戻せません）">検討へ切替</button>
+      <label class="toggle-chip hidden" id="reviewOpsWrap" title="閲覧専用（操作ロック中）。ONにすると手を選んで分岐を作れます">
+        <input type="checkbox" id="chkReviewOps" />
+        <span>操作</span>
+      </label>
+      <label class="toggle-chip" id="revealToggleWrap" title="相手の手札・裏側カードを公開（観戦/検討/終局後）">
+        <input type="checkbox" id="chkRevealOpp" />
+        <span>相手公開</span>
+      </label>
+      <button class="btn" id="btnDeckView" type="button" title="デッキの中身と、デッキに残っている枚数">デッキ</button>
+      <button class="btn" id="btnCardSearch" type="button" title="全カード（最新DB含む）の効果と画像を検索">カード検索</button>
+      <!-- 2026-12-03 review: less used controls in one menu so the top bar stays on one line -->
+      <details class="more-menu" id="moreMenu">
+        <summary class="btn">その他 ▾</summary>
+        <div class="more-menu-body">
+          <label class="more-row" title="相手AIの手番やリプレイ再生の速さ">AI速度
+            <select id="selAiSpeed">
+              <option value="slow">ゆっくり</option>
+              <option value="normal">普通</option>
+              <option value="fast">速い</option>
+            </select>
+          </label>
+          <button class="btn" id="btnExport">リプレイ保存</button>
+          <label class="btn" style="cursor:pointer;">
+            リプレイ読込<input type="file" id="fileImport" accept=".json" hidden />
+          </label>
+          <a class="btn" href="/live">実戦の手動解析</a>
+          <div class="more-keys">キー操作：← → 1判断戻る/進む（検討・終局後）／Space 再生・停止（閲覧中）／N チェーンしない／Enter 決定・発動／Esc 閉じる</div>
+        </div>
+      </details>
+    </div>
+  </header>
+
+  <div id="errorBar" class="error-bar hidden"></div>
+
+  <main class="workspace">
+    <!-- Left Column: Card Inspector + Action Menu -->
+    <aside class="panel left-panel">
+      <section class="card-inspector">
+        <div class="panel-header"><span>カード詳細</span><button class="panel-close" type="button" data-close-panel="left" title="左パネルを閉じる（画面左端の ▶ で再表示）">✕</button></div>
+        <div id="inspectorBody" class="inspector-body empty">
+          盤面や手札のカードにマウスを合わせるかクリックすると詳細が表示されます。
+        </div>
+      </section>
+
+      <section class="action-panel">
+        <div class="panel-header">
+          <span id="promptTitle">操作メニュー</span>
+          <span class="badge-count" id="actionCount">0</span>
+        </div>
+        <div id="chainBox" class="chain-box hidden"></div>
+        <div id="actionList" class="action-list"></div>
+      </section>
+    </aside>
+
+    <!-- Center Column: Duel Field -->
+    <section class="board-stage" id="arenaBoardHost"></section>
+
+    <!-- Right Column: Evaluation + Graph + Candidates + Branches & History -->
+    <aside class="panel right-panel">
+      <section class="eval-section">
+        <div class="panel-header">
+          <span>形勢評価（AI参考評価・未補正）</span>
+          <span class="eval-model-tag" id="evalModelTag">-</span>
+          <button class="panel-close" type="button" data-close-panel="right" title="右パネルを閉じる（画面右端の ◀ で再表示）">✕</button>
+        </div>
+        <div class="eval-summary">
+          <div class="eval-perspective-note" id="evalPerspectiveNote">評価符号: 先攻基準</div>
+          <div class="eval-score-row">
+            <span class="side-tag p0">先攻</span>
+            <span class="eval-main-num" id="evalScoreText">互角 (50.0%)</span>
+            <span class="side-tag p1">後攻</span>
+          </div>
+          <div class="eval-bar-wrap">
+            <div class="eval-bar-p0" id="evalBarP0" style="width: 50%;"></div>
+            <div class="eval-bar-mid"></div>
+          </div>
+          <div class="eval-sub-note" id="evalSubNote"></div>
+        </div>
+      </section>
+
+      <section class="graph-section">
+        <div class="panel-header">
+          <span>形勢推移グラフ（横軸: 判断数）</span>
+          <span class="muted-small" id="graphHoverInfo">-</span>
+        </div>
+        <div class="graph-box">
+          <svg id="evalGraph" viewBox="0 0 360 140" preserveAspectRatio="none"></svg>
+        </div>
+      </section>
+
+      <section class="candidates-section">
+        <div class="panel-header">
+          <span>AI 候補手（選択傾向）</span>
+          <span class="muted-small" title="AIがこの局面で各選択肢を選ぶ傾向(%)であり、勝率ではありません">選択確率（勝率ではない）</span>
+        </div>
+        <div id="candidatesList" class="candidates-list"></div>
+      </section>
+
+      <section class="effect-log-section">
+        <div class="panel-header">
+          <span>効果ログ（発動と対象）</span>
+          <span class="badge-count" id="effectLogCount">0</span>
+        </div>
+        <div id="effectLogList" class="effect-log-list"></div>
+      </section>
+
+      <section class="history-section">
+        <div class="panel-header">
+          <span>判断履歴（クリックで局面へ）</span>
+          <span class="badge-count" id="historyCount">0</span>
+        </div>
+        <div id="branchBar" class="branch-bar hidden"></div>
+        <div id="historyList" class="history-list"></div>
+      </section>
+    </aside>
+  </main>
+
+  <!-- Side panel open/close tabs (on the panel edges, outside the topbar) -->
+  <button class="panel-tab panel-tab-left" id="btnToggleLeft" type="button" title="左パネル（カード詳細・操作メニュー）を閉じる／開く">◀</button>
+  <button class="panel-tab panel-tab-right" id="btnToggleRight" type="button" title="右パネル（形勢評価・候補手・効果ログ・履歴）を閉じる／開く">▶</button>
+
+  <!-- Card Quick-Action Popover -->
+  <div id="cardPopover" class="card-popover hidden"></div>
+
+  <!-- Pile Modal -->
+  <div id="pileModal" class="modal hidden">
+    <div class="modal-backdrop" id="pileModalCloseBg"></div>
+    <div class="modal-content wide">
+      <div class="modal-header">
+        <h3 id="pileModalTitle">カード一覧</h3>
+        <button class="btn-icon" id="pileModalClose">✕</button>
+      </div>
+      <div id="pileModalGrid" class="pile-grid"></div>
+    </div>
+  </div>
+
+  <!-- New Game Modal -->
+  <div id="newGameModal" class="modal hidden">
+    <div class="modal-backdrop" id="newGameCloseBg"></div>
+    <div class="modal-content">
+      <div class="modal-header">
+        <h3>新規対局の設定</h3>
+        <button class="btn-icon" id="newGameClose">✕</button>
+      </div>
+      <form id="newGameForm" class="modal-form">
+        <div class="form-grid">
+          <div class="form-options form-mode-box">
+            <label style="flex:1;">モード
+              <select id="ngMode">
+                <option value="practice" selected>練習（人間 vs AI・ヒント切替可・相手非公開）</option>
+                <option value="match">対戦（人間 vs AI・ヒント無・相手非公開）</option>
+                <option value="spectate">観戦（AI vs AI・両者手札公開）</option>
+                <option value="review">検討（固定シード実験・巻き戻し可）</option>
+              </select>
+            </label>
+          </div>
+
+          <div class="form-card">
+            <h4>先攻 (Player 1)</h4>
+            <label>操作
+              <select id="ngCtrl0">
+                <option value="human" selected>人間 (あなた)</option>
+                <option value="ai">AI</option>
+              </select>
+            </label>
+            <label>デッキ
+              <select id="ngDeck0"></select>
+            </label>
+            <label>AIモデル
+              <select id="ngModel0"></select>
+            </label>
+            <div class="muted-small" id="ngNote0"></div>
+            <button class="btn btn-small" id="btnDeckRecipe0" type="button">デッキ内容</button>
+          </div>
+
+          <div class="form-card">
+            <h4>後攻 (Player 2)</h4>
+            <label>操作
+              <select id="ngCtrl1">
+                <option value="ai" selected>AI</option>
+                <option value="human">人間 (あなた)</option>
+              </select>
+            </label>
+            <label>デッキ
+              <select id="ngDeck1"></select>
+            </label>
+            <label>AIモデル
+              <select id="ngModel1"></select>
+            </label>
+            <div class="muted-small" id="ngNote1"></div>
+            <button class="btn btn-small" id="btnDeckRecipe1" type="button">デッキ内容</button>
+          </div>
+
+          <details class="ng-hands" id="ngHands">
+            <summary>初手を指定する <span class="muted-small" id="ngHandsSummary">指定なし（ランダム）</span></summary>
+            <div id="ngHandsNeedMode" class="oh-need hidden">
+              <span>初手の指定は「検討」「観戦」で使えます。</span>
+              <button class="btn btn-small" type="button" id="ngHandsUseReview">検討モードにする</button>
+            </div>
+            <div id="ngHandsBody">
+              <div class="oh-tabs">
+                <button type="button" class="oh-tab p0 active" id="ngHandTab0">先攻の初手 <span class="oh-n"></span></button>
+                <button type="button" class="oh-tab p1" id="ngHandTab1">後攻の初手 <span class="oh-n"></span></button>
+              </div>
+              <div class="oh-slots" id="ngHandSlots"></div>
+              <div class="oh-tools">
+                <button class="btn btn-small" type="button" id="ngHandFill">空きをランダムに埋める</button>
+                <button class="btn btn-small" type="button" id="ngHandClear">クリア</button>
+              </div>
+              <div class="oh-cards" id="ngHandCards"></div>
+              <p class="oh-note">選んだ枚数だけ配り、空きは補充しません。1枚も選ばない側はランダムに5枚です。2ターン目以降は通常通りドローフェイズに1枚ドローします。検討モードでは両者の手を自分で選べます。</p>
+            </div>
+          </details>
+
+          <div class="form-options">
+            <label>乱数シード（観戦・検討のみ指定可）
+              <input type="number" id="ngSeed" placeholder="対戦/練習は自動生成" disabled />
+            </label>
+            <label class="checkbox-inline" title="以前の採用モデルや研究用モデルも選べるようにします（通常は各デッキの現在の採用モデルだけ）">
+              <input type="checkbox" id="ngShowOldModels" />
+              <span>旧モデルも表示</span>
+            </label>
+            <label class="checkbox-inline">
+              <input type="checkbox" id="ngPosAdapter" checked />
+              <span>表示形式の自動補正を有効にする</span>
+            </label>
+          </div>
+        </div>
+
+        <div class="swap-row"><button class="btn btn-small" id="btnSwapSeats" type="button" title="先攻と後攻のデッキ・AI・操作者を入れ替えます">⇄ 先攻・後攻を入れ替え</button></div>
+        <div class="modal-actions">
+          <button type="button" class="btn" id="btnCancelNewGame">キャンセル</button>
+          <button type="submit" class="btn btn-primary">対局開始</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <script src="/static/arena_board.js"></script><script src="/static/md_prompt.js"></script><script src="/static/move_anim.js"></script><script src="/static/opening_hand.js"></script><script src="/static/app.js"></script><script src="/static/card_search.js"></script>
+<script>
+(function () {
+  const KEY = "arena.panelsClosed";
+  let closed = {};
+  try { closed = JSON.parse(localStorage.getItem(KEY) || "{}") || {}; } catch (e) {}
+  function apply() {
+    document.body.classList.toggle("hide-left", !!closed.left);
+    document.body.classList.toggle("hide-right", !!closed.right);
+    const l = document.getElementById("btnToggleLeft"), r = document.getElementById("btnToggleRight");
+    if (l) { l.textContent = closed.left ? "▶" : "◀"; l.title = closed.left ? "左パネル（カード詳細・操作メニュー）を開く" : "左パネルを閉じる"; }
+    if (r) { r.textContent = closed.right ? "◀" : "▶"; r.title = closed.right ? "右パネル（形勢評価・候補手・効果ログ・履歴）を開く" : "右パネルを閉じる"; }
+    try { localStorage.setItem(KEY, JSON.stringify(closed)); } catch (e) {}
+    window.dispatchEvent(new Event("resize"));
+  }
+  function toggle(side, v) { closed[side] = v === undefined ? !closed[side] : v; apply(); }
+  document.getElementById("btnToggleLeft").addEventListener("click", () => toggle("left"));
+  document.getElementById("btnToggleRight").addEventListener("click", () => toggle("right"));
+  document.querySelectorAll("[data-close-panel]").forEach(b => b.addEventListener("click", ev => { ev.stopPropagation(); toggle(b.dataset.closePanel, true); }));
+  apply();
+})();
+</script>
+</body>
+</html>

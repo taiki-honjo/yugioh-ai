@@ -1,0 +1,282 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>実戦の手動解析 — Yu-Gi-Oh! AI Duel Arena</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+  <link rel="stylesheet" href="/static/live.css" />
+</head>
+<body class="live-page">
+  <header class="topbar">
+    <div class="topbar-left">
+      <a class="btn" href="/">← AI対戦へ戻る</a>
+      <div class="brand">
+        <span class="brand-badge">YGO AI</span>
+        <span class="brand-title">実戦アシスト（手動解析）</span>
+      </div>
+      <div class="status-pill" id="liveTopStatus">Turn 1 / メイン1 / 自分ターン</div>
+    </div>
+    <div class="topbar-controls">
+      <button class="btn btn-primary" id="analyze" type="button">評価を更新</button>
+      <label class="toggle-chip" title="盤面や設定を変更したあと自動で評価を更新する">
+        <input type="checkbox" id="auto" checked />
+        <span>自動評価</span>
+      </label>
+      <button class="btn" id="reset" type="button">盤面リセット</button>
+    </div>
+  </header>
+
+  <div id="errorBar" class="error-bar hidden" role="alert">
+    <span id="error"></span>
+    <button class="btn-icon" id="btnCloseError" type="button">✕</button>
+  </div>
+
+  <main class="workspace live-workspace">
+    <!-- Left / Main Stage: Duel Simulator-inspired Wide Field + Clear UX Toolbar -->
+    <section class="live-board-col">
+      <div class="board-toolbar">
+        <div class="toolbar-group">
+          <button class="btn btn-sm" id="undoAction" type="button" disabled title="直前の操作を1つ取り消す">↩ 1つ戻す</button>
+          <div class="turn-switch" role="group" aria-label="手番切替">
+            <button class="btn btn-sm turn-btn active" id="selfTurn" type="button">自分のターン</button>
+            <button class="btn btn-sm turn-btn" id="opponentTurn" type="button">相手のターン</button>
+          </div>
+          <label class="toolbar-phase-wrap">
+            <span>フェイズ</span>
+            <select id="phase">
+              <option value="draw">ドロー</option>
+              <option value="standby">スタンバイ</option>
+              <option value="main1" selected>メイン1</option>
+              <option value="battle_start">バトル開始</option>
+              <option value="battle">バトル</option>
+              <option value="main2">メイン2</option>
+              <option value="end">エンド</option>
+            </select>
+          </label>
+        </div>
+        <div class="toolbar-group">
+          <button class="btn btn-sm btn-opp-quick" id="btnQuickHandtrap" type="button" title="相手の手札誘発や手札からの行動を記録（相手手札−1）">+ 相手の手札誘発</button>
+          <button class="btn btn-sm" id="unknown" type="button" title="相手の伏せカード（モンスター・魔法罠・裏側除外）を追加">+ 相手の伏せカード</button>
+        </div>
+      </div>
+
+      <div class="stage-prompt-bar">
+        <span id="selectionNote" class="stage-prompt-text" aria-live="polite">
+          カードをクリックで召喚・効果発動・移動 ／ 空き枠クリックでカード配置
+        </span>
+        <div id="selectedInlineControls" class="selected-inline hidden">
+          <span id="selectedStatsRow" class="inline-stats hidden">
+            <label>ATK <input id="selAtk" type="number" min="-2" max="65535" placeholder="元" /></label>
+            <label>DEF <input id="selDef" type="number" min="-2" max="65535" placeholder="元" /></label>
+          </span>
+          <button class="btn btn-sm" id="clearSelection" type="button">キャンセル</button>
+        </div>
+        <span id="lastAction" class="last-action-pill hidden" aria-live="polite"></span>
+      </div>
+
+      <div id="visualBoard" class="live-visual-board"></div>
+    </section>
+
+    <!-- Right Sidebar: Always-Visible Deck Selector + Eval/Top3 + Big Search & Tabs -->
+    <aside class="panel right-panel live-sidebar">
+      <!-- Always-visible Deck & Model Selector -->
+      <section class="live-deck-bar">
+        <div class="deck-bar-row">
+          <label class="deck-select-wrap">
+            <span class="deck-bar-label">自分のデッキ</span>
+            <select id="deck"></select>
+          </label>
+          <button class="btn btn-sm btn-accent" id="loadExtra" type="button" title="選択中デッキのEXデッキをすべて配置">EX一括配置</button>
+        </div>
+        <div class="deck-bar-row model-row">
+          <label class="model-select-wrap">
+            <span class="deck-bar-label">評価AIモデル</span>
+            <select id="model"></select>
+          </label>
+        </div>
+      </section>
+
+      <!-- Evaluation + Top 3 Candidates -->
+      <section class="eval-section live-eval-section" aria-live="polite">
+        <div class="panel-header">
+          <span>形勢評価 &amp; AI候補（上位3件）</span>
+          <span class="eval-model-tag" id="status">未評価</span>
+        </div>
+        <div class="eval-summary">
+          <div class="eval-score-row">
+            <span class="side-tag p1">相手寄り (-)</span>
+            <span class="eval-main-num" id="value">未評価</span>
+            <span class="side-tag p0">自分寄り (+)</span>
+          </div>
+          <div class="live-gauge-wrap">
+            <div class="live-gauge-fill" id="evalGaugeFill"></div>
+            <div class="eval-bar-mid"></div>
+          </div>
+          <div class="eval-sub-note" id="evalSubNote">
+            自分基準の生Value（勝率換算なし）。単独局面・条件未検証の参考値です。
+          </div>
+        </div>
+        <div class="live-candidates-wrap">
+          <div id="liveCandidates" class="candidates-list live-candidates-list">
+            <div class="empty-hint">「評価を更新」でAIの上位3候補を表示します。</div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Bottom Tabs: Card Search / Settings / History -->
+      <section class="sidebar-tabs-section">
+        <div class="sidebar-tab-bar" role="tablist">
+          <button class="sidebar-tab active" id="sidebarTabInput" type="button">カード検索・追加</button>
+          <button class="sidebar-tab" id="sidebarTabSettings" type="button">LP・枚数設定</button>
+          <button class="sidebar-tab" id="sidebarTabHistory" type="button">履歴 <span class="badge-count" id="historyCount">0</span></button>
+        </div>
+
+        <!-- Tab 1: Big Search & Card Picker -->
+        <div class="sidebar-tab-panel" id="panelInput">
+          <div class="picker-mode-tabs" role="tablist">
+            <button class="picker-tab active" id="tabSelf" type="button">自分のカード</button>
+            <button class="picker-tab" id="tabOppAction" type="button" title="手札誘発や相手の手札からの行動（手札−1）">相手: 手札誘発</button>
+            <button class="picker-tab" id="tabOppBoard" type="button" title="枚数を変えずに相手の公開盤面・墓地へ追加">相手: 場・墓地</button>
+          </div>
+
+          <div class="search-hero-wrap">
+            <div class="search-input-box">
+              <span class="search-icon" aria-hidden="true">🔍</span>
+              <input id="search" type="search" placeholder="カード名・IDで検索（例: うらら / メディウス）" />
+              <button class="search-clear hidden" id="clearSearchBtn" type="button" title="検索をクリア">✕</button>
+            </div>
+          </div>
+
+          <div class="picker-controls">
+            <select id="owner" class="hidden">
+              <option value="self">自分</option>
+              <option value="opponent">相手</option>
+            </select>
+            <label id="inputActionWrap" class="hidden">行動（相手手札−1）
+              <select id="inputAction">
+                <option value="board">公開状態を追加（枚数変更なし）</option>
+                <option value="hand_grave">手札から使用 → 墓地（うらら・Gなど）</option>
+                <option value="hand_summon">手札から召喚 → モンスターゾーン</option>
+                <option value="hand_activate">手札から発動 → 魔法・罠ゾーン</option>
+              </select>
+            </label>
+            <label id="zoneWrap">追加先
+              <select id="zone"></select>
+            </label>
+            <label>検索範囲
+              <select id="scope">
+                <option value="deck">自分のデッキ</option>
+                <option value="all">全カード</option>
+              </select>
+            </label>
+          </div>
+
+          <div id="pickerHint" class="picker-hint">
+            カードをクリックすると指定先へ追加します。
+          </div>
+
+          <div id="choices" class="choices-grid"></div>
+        </div>
+
+        <!-- Tab 2: LP / Counts / Turn Order -->
+        <div class="sidebar-tab-panel hidden" id="panelSettings">
+          <div class="settings-grid" id="settings">
+            <label>自分LP
+              <input id="own_lp" type="number" min="1" max="65535" value="8000" />
+            </label>
+            <label>相手LP
+              <input id="opp_lp" type="number" min="1" max="65535" value="8000" />
+            </label>
+            <label>ターン数
+              <input id="turn" type="number" min="1" max="999" value="1" />
+            </label>
+            <label>自分の先後
+              <select id="own_first">
+                <option value="true">先攻</option>
+                <option value="false">後攻</option>
+              </select>
+            </label>
+            <label class="hidden">今のターン
+              <select id="own_turn">
+                <option value="true">自分</option>
+                <option value="false">相手</option>
+              </select>
+            </label>
+            <label>自分の残り山札
+              <input id="own_deck_count" type="number" min="0" max="60" value="35" />
+            </label>
+            <label>相手の残り山札
+              <input id="opp_deck_count" type="number" min="0" max="60" value="35" />
+            </label>
+            <label>相手の手札枚数
+              <div class="stepper">
+                <button class="btn-step" type="button" data-step-target="opp_hand_count" data-step="-1">−</button>
+                <input id="opp_hand_count" type="number" min="0" max="60" value="5" />
+                <button class="btn-step" type="button" data-step-target="opp_hand_count" data-step="1">+</button>
+              </div>
+            </label>
+            <label>相手のEX枚数
+              <div class="stepper">
+                <button class="btn-step" type="button" data-step-target="opp_extra_count" data-step="-1">−</button>
+                <input id="opp_extra_count" type="number" min="0" max="15" value="15" />
+                <button class="btn-step" type="button" data-step-target="opp_extra_count" data-step="1">+</button>
+              </div>
+            </label>
+          </div>
+        </div>
+
+        <!-- Tab 3: Evaluation History -->
+        <div class="sidebar-tab-panel hidden" id="panelHistory">
+          <ol id="history" class="live-history-list"></ol>
+        </div>
+      </section>
+    </aside>
+  </main>
+
+  <!-- Card Quick-Action Popover (same interactive paradigm as /) -->
+  <div id="cardPopover" class="card-popover hidden"></div>
+
+  <!-- Pile Modal -->
+  <div id="pileModal" class="modal hidden">
+    <div class="modal-backdrop" id="pileModalCloseBg"></div>
+    <div class="modal-content wide">
+      <div class="modal-header">
+        <h3 id="pileModalTitle">カード一覧</h3>
+        <button class="btn-icon" id="pileModalClose" type="button">✕</button>
+      </div>
+      <div id="pileModalGrid" class="pile-grid"></div>
+    </div>
+  </div>
+
+  <!-- Effect Target / Search / Special Summon Resolution Modal -->
+  <div id="effectModal" class="modal hidden">
+    <div class="modal-backdrop" id="effectModalCloseBg"></div>
+    <div class="modal-content wide effect-modal-content">
+      <div class="modal-header">
+        <div>
+          <h3 id="effectModalTitle">効果処理・対象選択</h3>
+          <div id="effectModalSubtitle" class="muted-small"></div>
+        </div>
+        <button class="btn-icon" id="effectModalClose" type="button">✕</button>
+      </div>
+      <div id="effectModalBody" class="effect-modal-body"></div>
+      <div class="effect-modal-footer">
+        <label id="effectAutoGraveWrap" class="toggle-chip hidden">
+          <input type="checkbox" id="effectAutoGraveChk" checked />
+          <span>処理後、発動カードを墓地へ送る</span>
+        </label>
+        <div class="effect-footer-btns">
+          <button class="btn" id="effectShowAllBtn" type="button">デッキ・EXから手動で選ぶ</button>
+          <button class="btn btn-primary" id="effectFinishBtn" type="button">処理を完了する</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script src="/static/arena_board.js"></script>
+  <script src="/static/live_actions.js"></script>
+  <script src="/static/live_board.js"></script>
+  <script src="/static/live.js"></script>
+</body>
+</html>
