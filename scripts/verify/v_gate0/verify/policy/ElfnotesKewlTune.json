@@ -1,0 +1,89 @@
+{
+  "schema": 1,
+  "deck": "ElfnotesKewlTune",
+  "hand_family": "elfnotes",
+  "eval_sets": [
+    {
+      "path": "experiments/elfnotes-rl-20261114/demos",
+      "split": "validation",
+      "role": "heldout",
+      "note": "既存の展開テスト"
+    },
+    {
+      "path": "experiments/elfnotes-rl-20261114/demos",
+      "split": "holdout",
+      "role": "heldout"
+    },
+    {
+      "path": "experiments/auto-demo-20261215/elfnotes/openings-v1/base",
+      "split": "validation",
+      "role": "heldout",
+      "note": "既存の展開テスト（12-15 版デッキ）"
+    },
+    {
+      "path": "experiments/auto-demo-20261215/elfnotes/openings-v1/base",
+      "split": "holdout",
+      "role": "heldout"
+    },
+    {
+      "path": "references/elfnotes-openings-20261203/opening-manifest.json",
+      "key": "validation",
+      "role": "heldout"
+    },
+    {
+      "path": "experiments/auto-demo-20261215/elfnotes/openings-v1/openings-20261203/opening-manifest.json",
+      "key": "validation",
+      "role": "heldout"
+    },
+    {
+      "path": "experiments/four-deck-rl-20261129/elf-random-hands-20261212",
+      "split": "validation",
+      "role": "recall",
+      "note": "学習側と同じ初手を使う再現テスト"
+    },
+    {
+      "path": "experiments/four-deck-rl-20261129/elf-handtraps-20261213",
+      "split": "validation",
+      "role": "recall",
+      "note": "学習側と同じ初手を使う再現テスト"
+    },
+    {
+      "path": "experiments/auto-demo-20261215/elfnotes/random-hands-v1",
+      "split": "validation",
+      "role": "recall",
+      "note": "学習側と同じ初手を使う再現テスト"
+    },
+    {
+      "path": "experiments/auto-demo-20261215/elfnotes/handtraps-v1",
+      "split": "validation",
+      "role": "recall",
+      "note": "学習側と同じ初手を使う再現テスト"
+    },
+    {
+      "path": "experiments/training-ab-20261214/heldout",
+      "split": "validation",
+      "role": "heldout",
+      "note": "開発用の未知の手札 200 手"
+    },
+    {
+      "path": "experiments/auto-demo-20261215/elfnotes/v20/hands.json",
+      "key": "splits.final",
+      "role": "heldout",
+      "note": "最終試験の 200 手"
+    }
+  ],
+  "eval_seeds": [
+    {
+      "seed": 20261913,
+      "pairs": 64,
+      "note": "独立シード評価"
+    },
+    {
+      "seed": 20262013,
+      "pairs": 64,
+      "note": "独立シード評価"
+    }
+  ],
+  "rule_exceptions": [],
+  "case_waivers": []
+}

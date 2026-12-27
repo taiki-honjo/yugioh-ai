@@ -1,0 +1,25 @@
+{
+  "schema": 1,
+  "deck": "LightDarkDarkMagician",
+  "hand_family": "lddm",
+  "eval_sets": [],
+  "rule_exceptions": [
+    {
+      "id": "lddm-keep-souls-servant",
+      "check": "unset_spell_trap",
+      "cards": [
+        {
+          "code": 23020408,
+          "name": "魂のしもべ"
+        }
+      ],
+      "reason": "捨て札として使うため、伏せずに手札へ残してよい",
+      "approved_by": "user",
+      "approved_on": "2026-12-09",
+      "source": "experiments/lddm-ai-20261205/code/set_manifest_20261209.py",
+      "expires": null,
+      "review_on": "2027-03-31"
+    }
+  ],
+  "case_waivers": []
+}

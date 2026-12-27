@@ -1,0 +1,375 @@
+"""項目 4: 手本を再生すると同じ結果になる（docs/guard-and-verify-design-2026-12-25.md の 2.3）。verify.py から使う。
+
+  kind_of(rec)      record.json の形式を見分ける
+  check_cf(...)     反実仮想（対局の途中を切り出した手本）。再生はせず、専用の検査の報告とファイルの sha256 を照合する
+  replay(sess, ...) 1 本の再生と照合。エンジンの口（Session）だけを使うので、テストでは偽のエンジンでも動く
+  run_workers(...)  別プロセス（replay.py --worker）で再生する。エンジンが落ちても、その 1 本だけが「検査できない」になる
+
+記録と違えば、その手の番号（0 始まり。observations.npz の行）を出して止める。似た選択肢への読み替えはしない。
+"""
+import argparse
+import concurrent.futures
+import functools
+import importlib.util
+import json
+import os
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path[:] = [p for p in sys.path if Path(p or '.').resolve() != HERE]  # 学習側の import に、このフォルダの同名ファイルを拾わせない
+
+
+def sibling(name):
+    key = f'ygo_verify_{name}'
+    if key not in sys.modules:
+        spec = importlib.util.spec_from_file_location(key, HERE / f'{name}.py')
+        sys.modules[key] = mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+    return sys.modules[key]
+
+
+P, Z, G = sibling('policy_loader'), sibling('npz'), sibling('gate')
+
+OBS = ('cards_', 'global_', 'actions_', 'h_actions_')
+ACTION_COLS, A_MSG = 12, 3
+HAND, MZONE, SZONE = 2, 4, 8
+LIMIT = 4000  # 1 本の手数（両席の合計）の上限
+
+
+class Unsupported(Exception):
+    """記録不足・未対応の形式・エンジンの異常（検査できない）。"""
+
+
+class Mismatch(Exception):
+    """記録と違う。step は observations.npz の行番号（手と結び付かなければ None）。"""
+
+    def __init__(self, step, msg):
+        super().__init__(msg)
+        self.step = step
+
+
+# ------------------------------------------------------------------ 形式
+def kind_of(rec):
+    """'hist'・'fixture'・'cf' のどれか。再生できない形式なら Unsupported。"""
+    if isinstance(rec.get('branch'), dict) and isinstance(rec.get('search'), dict):
+        return 'cf'
+    if not (isinstance(rec.get('fixture'), list) and isinstance(rec.get('make'), dict)):
+        raise Unsupported('再生情報（fixture・make）が record.json にない。新しい学習に使うなら記録し直す')
+    if 'seed' not in rec['make']:
+        raise Unsupported('make に seed がない')
+    if not isinstance(rec.get('board'), list):
+        raise Unsupported('照合する盤面（board）が record.json にない')
+    if rec.get('seat') not in (None, 0):
+        raise Unsupported('学習側が後攻の記録には対応していない')
+    if isinstance(rec.get('hist'), list) and isinstance(rec.get('mine'), list):
+        return 'hist'
+    if (rec.get('handtrap') or rec.get('ht_kind')) and not isinstance(rec.get('opponent_steps'), list):
+        raise Unsupported('相手が手札誘発を使う手本なのに、相手の手（opponent_steps）が record.json にない')
+    return 'fixture'
+
+
+@functools.lru_cache(maxsize=None)
+def _json(path):
+    try:
+        return json.loads(path.read_text(encoding='utf-8')), P.file_sha(path)
+    except (OSError, ValueError) as exc:
+        raise Unsupported(f'反実仮想の手本は、専用の検査（t1_validate.py など）の報告が要る: {path.name}: {exc}') from exc
+
+
+def check_cf(root, split, index, case, rec, npz_sha, rec_sha):
+    """凍結した反実仮想の手本 <抽出>/frozen を、<抽出>/validate_report.json と照合する。→ 使った報告 {パス: sha256}"""
+    root = Path(root)
+    manifest, manifest_sha = _json(root / 'manifest.json')
+    report, report_sha = _json(root.parent / 'validate_report.json')
+    try:
+        files, rows = manifest['files'], [r for r in report['cases'] if r['case_id'] == case]
+        want = {f: (files.get(f'{split}/{case}/{f}'), rows[0]['files_sha256'][f] if rows else None) for f in ('observations.npz', 'record.json')}
+    except (KeyError, TypeError) as exc:
+        raise Unsupported(f'検査の報告が未対応の形式: {exc!r}') from exc
+    if len(rows) != 1:
+        raise Unsupported(f'検査の報告にこの手本が {len(rows)} 件ある')
+    if report.get('smoke'):
+        raise Unsupported('動作確認用（--smoke）の検査の報告は使えない')
+    if rows[0].get('ok') is not True or rows[0].get('errors'):
+        raise Mismatch(None, f"専用の検査に合格していない: {rows[0].get('errors')}")
+    if bad := [f for f, sha in (('observations.npz', npz_sha), ('record.json', rec_sha)) if want[f] != (sha, sha)]:
+        raise Mismatch(None, f"{'・'.join(bad)} の sha256 が、検査の報告か manifest.json と違う")
+    if files.get(Path(index).name) != _json(Path(index))[1]:
+        raise Mismatch(None, '索引の sha256 が manifest.json と違う')
+    if manifest.get('validate_report_sha256', report_sha) != report_sha:
+        raise Mismatch(None, 'validate_report.json の sha256 が manifest.json と違う')
+    for k in ('t1_ledger_sha256', 't2_ledger_sha256', 'plan_ledger_sha256'):
+        if len({x[k] for x in (rec, manifest, report) if k in x}) > 1:
+            raise Mismatch(None, f'{k} が、手本・manifest.json・検査の報告でそろわない')
+    return {root / 'manifest.json': manifest_sha, root.parent / 'validate_report.json': report_sha}
+
+
+# ------------------------------------------------------------------ 1 本の再生
+def sig(a):
+    """hist 形式の mine に記録した、選択肢の中身（= engine_map40b.sig）。"""
+    return [a['act'], a['code'], a['phase'], a['spec'][:1], a['effect'], a['place'], a['finish'], a['position']]
+
+
+_cards = functools.lru_cache(maxsize=None)(P.CardDB)
+
+
+def field(s):
+    return sorted(int(c['code']) for c in s['cards'] if c['controller'] == 0 and c['location'] in (MZONE, SZONE))
+
+
+class Line:
+    """自分の手を記録と 1 手ずつ比べる。"""
+
+    def __init__(self, sess, rec, arrays):
+        self.sess, self.rec, self.a = sess, rec, arrays
+        self.labels, self.message = arrays['labels'].values(), arrays['message'].values()
+        self.turns = arrays['turn'].values() if 'turn' in arrays else None
+        self.n, self.ends = 0, []
+
+    def step(self, s, idx, who=None):
+        if not 0 <= idx < len(s['actions']):
+            raise Mismatch(who, f"選択肢 {idx} がない（{len(s['actions'])} 個。{s['message']}）")
+        if self.sess.step(idx):
+            raise Mismatch(who, '対局が途中で終わった')
+
+    def own(self, s, idx=None):
+        """自分の手。idx は hist の番号（fixture 形式では None）。"""
+        n = self.n
+        if n >= len(self.labels):
+            raise Mismatch(n, f"手本の手をすべて使った後に、自分の選択が残っている（{s['message']}、ターン {s['turn_count']}）")
+        label, row = self.labels[n], self.sess.row()
+        diff = []
+        for k, got in row.items():
+            w = len(self.a[k].data) // len(self.labels)
+            want = self.a[k].data[n * w:(n + 1) * w]
+            # chain は、書き出しスクリプトによって int32 か int64 で保存されている（中身は同じ整数）ので、数として比べる
+            if got != (want if k != 'chain' else Z.Arr(self.a[k].descr, (w // int(self.a[k].descr[2:]),), want).values()):
+                diff.append(k)
+        if diff:
+            raise Mismatch(n, f"観測が記録と違う: {'、'.join(diff)}")
+        if not 0 <= label < len(s['actions']):
+            raise Mismatch(n, f"ラベル {label} の選択肢がない（{len(s['actions'])} 個）")
+        if row['actions_'][label * ACTION_COLS + A_MSG] != self.message[n]:
+            raise Mismatch(n, f'message {self.message[n]} が、再生した選択肢と違う')
+        if self.turns and self.turns[n] != s['turn_count']:
+            raise Mismatch(n, f"turn {self.turns[n]} が、再生した {s['turn_count']} と違う")
+        a = s['actions'][label]
+        if idx is not None:
+            want_idx, want_sig = self.rec['mine'][n] if n < len(self.rec['mine']) else (None, None)
+            if not idx == want_idx == label:
+                raise Mismatch(n, f'選んだ番号がそろわない: labels {label}、hist {idx}、mine {want_idx}')
+            if sig(a) != want_sig:
+                raise Mismatch(n, f'選択肢の中身が記録と違う: {sig(a)}、記録は {want_sig}')
+        if a['phase'] == 'End' and s['turn_count'] == 1:  # 項目 3 の補助確認
+            own = [c for c in s['cards'] if c['controller'] == 0]
+            self.ends.append(dict(step=n, hand=[int(c['code']) for c in own if c['location'] == HAND],
+                                  free=5 - len({c['sequence'] for c in own if c['location'] == SZONE and c['sequence'] < 5})))
+        self.n += 1
+        self.step(s, label, n)
+
+
+def _hist(line):
+    """両席の選択番号をそのまま使う（= demo_io.replay）。→ 最終盤面"""
+    sess, rec = line.sess, line.rec
+    for j, idx in enumerate(rec['hist']):
+        s = sess.snapshot()
+        if s['to_play'] == 0 and s['turn_count'] == 1:
+            line.own(s, idx)
+        else:
+            try:
+                line.step(s, idx)
+            except Mismatch as exc:
+                raise Mismatch(line.n, f'この手の前にある相手側の選択（hist の {j} 番目）: {exc}') from exc
+    if not line.n == len(line.labels) == len(rec['mine']):
+        raise Mismatch(line.n, f"自分の手の数がそろわない: 再生 {line.n}、labels {len(line.labels)}、mine {len(rec['mine'])}")
+    s = sess.snapshot()
+    if s['turn_count'] != 2 or s['chain_size']:
+        raise Mismatch(None, f"hist を使い切っても 1 ターン目が終わっていない（ターン {s['turn_count']}）")
+    return field(s)
+
+
+def _fixture(line):
+    """自分は labels、相手は opponent_steps（順番どおり、違えば不合格）、なければパス。→ 1 ターン目が終わった時点の盤面"""
+    sess, opp, board, k = line.sess, line.rec.get('opponent_steps') or [], None, 0
+    for _ in range(LIMIT):
+        s = sess.snapshot()
+        if board is None and s['turn_player'] == 1 and s['chain_size'] == 0:
+            board = field(s)
+        if board is not None and line.n == len(line.labels) and k == len(opp):
+            return board
+        if s['to_play'] == 0:
+            line.own(s)
+        elif k < len(opp):
+            want = opp[k]
+            acts = [sess.ident(a) for a in s['actions']]
+            if want['chosen'] not in acts or want.get('turn', s['turn_count']) != s['turn_count'] or want.get('message', s['message']) != s['message']:
+                raise Mismatch(line.n, f"この手の前にある相手の手 {k}（{want['chosen']}）が選択肢にない（{s['message']}、ターン {s['turn_count']}）")
+            k += 1
+            line.step(s, acts.index(want['chosen']), line.n)
+        else:
+            line.step(s, sess.passive(s), line.n)
+    raise Mismatch(line.n, f'{LIMIT} 手を超えても終わらない')
+
+
+def replay(open_session, rec, arrays):
+    """→ dict(ok, step, error, ends)。Unsupported（検査できない）はそのまま出す。"""
+    kind = kind_of(rec)
+    if rec.get('seed', rec['make']['seed']) != rec['make']['seed']:
+        return dict(ok=False, step=None, error=f"seed {rec['seed']} と make の seed {rec['make']['seed']} が違う", ends=[])
+    if rec.get('decisions', arrays['labels'].shape[0]) != arrays['labels'].shape[0]:
+        return dict(ok=False, step=None, error=f"decisions {rec['decisions']} と labels の {arrays['labels'].shape[0]} 手が違う", ends=[])
+    sess = open_session(rec['fixture'], rec['make'])
+    line = Line(sess, rec, arrays)
+    try:
+        board = (_hist if kind == 'hist' else _fixture)(line)
+        if any(isinstance(c, str) for c in rec['board']):  # 盤面をカード名で書いた手本（自動手本 v20 など）
+            board = [_cards().name(c) for c in board]
+        if sorted(board) != sorted(rec['board']):
+            extra, lost = list(board), list(rec['board'])
+            for c in rec['board']:
+                if c in extra:
+                    extra.remove(c)
+                    lost.remove(c)
+            raise Mismatch(None, f'最終盤面が record.json の board と違う: 再生だけにある {extra}、記録だけにある {lost}')
+        if n := sess.lua_errors():
+            raise Mismatch(None, f'再生中に Lua エラーが {n} 件')
+        return dict(ok=True, step=None, error=None, ends=line.ends)
+    except Mismatch as exc:
+        return dict(ok=False, step=exc.step, error=str(exc), ends=line.ends)
+    finally:
+        sess.close()
+
+
+# ------------------------------------------------------------------ 本物のエンジン（学習用コンテナの中だけ）
+class Engine:
+    """elf_train を読み込み、手本の書き出しと同じ環境（ClampedEnv + EnvPreprocess）を作る。学習はしない。"""
+
+    def __init__(self, elf_dir):
+        run = Path(tempfile.mkdtemp(prefix='verify-replay-'))
+        (run / 'config.json').write_text(json.dumps(dict(seed=1, ppo={}, imitation={}, rl={})))
+        sys.argv = [str(HERE / 'replay.py'), str(run)]  # elf_train は import のときに argv[1]/config.json を読む
+        sys.path.insert(0, str(elf_dir))
+        self.T = importlib.import_module('elf_train')
+        self.E, self.np = self.T.E, self.T.np
+
+    def loaded(self):
+        """実際に読み込んだものの sha256。train_container.sh の既定と違えば、verify.py が検査を止める。"""
+        pins, root = self.E.PINS, Path(self.E.RUNTIME)
+        return dict(native=P.file_sha(self.E.LOADED_NATIVE), vocab=P.file_sha(pins['vocabulary'][0]), card_scripts=G.tree_sha(root / 'card-scripts'),
+                    cards_cdb=P.file_sha(root / 'agent/assets/locale/ja/cards.cdb'))
+
+    def open(self, fixture, make):
+        for k in ('deck1', 'deck2'):
+            if not (Path(self.E.META_RUN) / f'decks/{make.get(k)}.ydk').is_file():
+                raise Unsupported(f'エンジンのデッキフォルダに {make.get(k)}.ydk がない（ENGINE_DECKS を学習と同じにする）')
+        return Session(self, fixture, make)
+
+
+class Session:
+    """1 局。snapshot・row・step・ident・passive・lua_errors・close だけを replay() に見せる。"""
+
+    def __init__(self, engine, fixture, make):
+        self.T, self.np, self.native = engine.T, engine.np, engine.E.v.native
+        self.ident, self.passive = engine.T.ident, engine.T.passive
+        v = engine.E.v
+        self.lua0 = self.native.get_lua_error_count()
+        self.native.set_benchmark_fixture(fixture)
+        env = v.ygoenv.make('YGOPro-v1', env_type='gymnasium', **{k: x for k, x in make.items() if k != 'env_type'})
+        env.num_envs = 1
+        self.box = dict(env=self.T.ClampedEnv(v.EnvPreprocess(env, skip_mask=True)))
+        self.obs, self.info = self.box['env'].reset()
+
+    def snapshot(self):
+        return self.native.benchmark_snapshot()
+
+    def row(self):
+        out = {k: self.np.asarray(self.obs[k])[0].tobytes() for k in OBS}
+        return dict(out, chain=tuple(self.T.features(self.info)[0].tolist()))
+
+    def step(self, idx):
+        self.obs, _, term, trunc, self.info = self.box['env'].step(self.np.array([idx], self.np.int32))
+        return bool(term[0] or trunc[0])
+
+    def lua_errors(self):
+        return self.native.get_lua_error_count() - self.lua0
+
+    def close(self):
+        self.obs = self.info = None  # 参照が残っていると、対局が解放されない
+        self.T.E.release(self.box)
+
+
+def worker(elf_dir):
+    """標準入力の仕事を 1 本ずつ再生し、結果を 1 行ずつ返す。エンジンの異常が出たら、そこで終わる（残りは新しいプロセスで続ける）。"""
+    tasks = [json.loads(x) for x in sys.stdin]
+    out = os.fdopen(os.dup(1), 'w', encoding='utf-8')
+    os.dup2(2, 1)  # エンジンや学習側の表示が、結果に混ざらないようにする
+
+    def send(**row):
+        out.write(json.dumps(row, ensure_ascii=False) + '\n')
+        out.flush()
+    engine = Engine(elf_dir)
+    send(ready=engine.loaded())
+    for t in tasks:
+        d = Path(t['path'])
+        try:
+            if [P.file_sha(d / 'observations.npz'), P.file_sha(d / 'record.json')] != t['sha']:
+                raise Unsupported('検査の途中でファイルが変わった')
+            res = replay(engine.open, json.loads((d / 'record.json').read_text(encoding='utf-8')), Z.load(d / 'observations.npz'))
+        except Unsupported as exc:
+            res = dict(uncheckable=str(exc))
+        except Exception as exc:
+            send(i=t['i'], uncheckable=f'再生中のエラー: {exc!r}')
+            raise
+        send(i=t['i'], **res)
+
+
+# ------------------------------------------------------------------ 呼び出し側
+def _drive(tasks, elf_dir, expect):
+    env = {k: v for k, v in os.environ.items() if k != 'ELF_EVAL_WORKER'} | {'JAX_PLATFORMS': 'cpu'}
+    todo, out = list(tasks), {}
+    while todo:
+        with tempfile.TemporaryFile('w+', encoding='utf-8') as f:
+            f.write(''.join(json.dumps(t) + '\n' for t in todo))
+            f.seek(0)
+            p = subprocess.Popen([sys.executable, '-B', str(HERE / 'replay.py'), '--worker', str(elf_dir)], stdin=f, stdout=subprocess.PIPE,
+                                 text=True, encoding='utf-8', env=env)
+        ready = None
+        with p:
+            for line in p.stdout:
+                row = json.loads(line)
+                if 'ready' in row:
+                    ready = row['ready']
+                    if bad := G.changed(expect, ready):
+                        p.kill()
+                        raise Unsupported(f"読み込んだエンジンが train_container.sh の標準と違う: {'、'.join(bad)}")
+                else:
+                    out[row.pop('i')] = row
+        if ready is None:
+            raise Unsupported(f'再生用のエンジンを読み込めない（学習用コンテナで実行する。終了コード {p.returncode}）')
+        left = [t for t in todo if t['i'] not in out]
+        if left and p.returncode == 0:
+            raise Unsupported('再生プロセスが途中で終わった')
+        if left and len(left) == len(todo):  # 1 本も返さずに落ちた。先頭の 1 本が原因
+            out[left[0]['i']] = dict(uncheckable=f'再生中にエンジンが落ちた（終了コード {p.returncode}）')
+            left = left[1:]
+        todo = left
+    return out
+
+
+def run_workers(tasks, elf_dir, expect, jobs=1):
+    """tasks: [{i, path, sha}]。expect は gate.engine_sha() の値。→ {i: 結果}"""
+    parts = [x for x in (tasks[k::jobs] for k in range(jobs)) if x]
+    out = {}
+    with concurrent.futures.ThreadPoolExecutor(max(len(parts), 1)) as ex:
+        for got in ex.map(lambda x: _drive(x, elf_dir, expect), parts):
+            out |= got
+    return out
+
+
+if __name__ == '__main__':
+    ap = argparse.ArgumentParser(description='verify.py が使う再生プロセス。直接は使わない。')
+    ap.add_argument('--worker', required=True, metavar='<elf_train.py のフォルダ>')
+    worker(ap.parse_args().worker)

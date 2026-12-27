@@ -1,0 +1,31 @@
+{
+  "schema": 1,
+  "deck": "Map40B",
+  "hand_family": "map40b",
+  "eval_sets": [
+    {
+      "path": "experiments/yummy-map40b-20261223/train_map40b/demos",
+      "split": "validation",
+      "role": "heldout"
+    },
+    {
+      "path": "experiments/yummy-map40b-20261223/train_map40b/demos",
+      "split": "holdout",
+      "role": "heldout"
+    }
+  ],
+  "eval_seeds": [
+    {
+      "seed": 20261317,
+      "pairs": 64,
+      "note": "独立シード評価"
+    },
+    {
+      "seed": 20261417,
+      "pairs": 64,
+      "note": "独立シード評価"
+    }
+  ],
+  "rule_exceptions": [],
+  "case_waivers": []
+}

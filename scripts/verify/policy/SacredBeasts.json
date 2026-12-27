@@ -1,0 +1,43 @@
+{
+  "schema": 1,
+  "deck": "SacredBeasts",
+  "hand_family": "sacredbeasts",
+  "eval_sets": [
+    {
+      "path": "experiments/sacred-beasts-ai-20261212/set-20261212/demos",
+      "split": "validation",
+      "role": "recall",
+      "note": "学習側と同じ初手を使う再現テスト"
+    },
+    {
+      "path": "experiments/sacred-beasts-ai-20261212/set-20261213/demos",
+      "split": "validation",
+      "role": "recall",
+      "note": "学習側と同じ初手を使う再現テスト"
+    },
+    {
+      "path": "experiments/auto-demo-sb-20261216/sacredbeasts/v6/eval-cases.json",
+      "key": "doc",
+      "role": "heldout",
+      "note": "初動メモの試験（sb_doc_test.CASES）の控え"
+    },
+    {
+      "entry_attr": "CASES",
+      "role": "recall",
+      "note": "学習側と同じ初手を使う再現テスト（2026-12-25 ユーザー承認）"
+    },
+    {
+      "entry_attr": "DT.CASES",
+      "role": "heldout",
+      "note": "初動メモの試験。sb_rl.py が実際に使う一覧"
+    },
+    {
+      "path": "experiments/auto-demo-sb-20261216/sacredbeasts/v6/hands.json",
+      "key": "splits.final",
+      "role": "heldout",
+      "note": "最終試験の 200 手"
+    }
+  ],
+  "rule_exceptions": [],
+  "case_waivers": []
+}

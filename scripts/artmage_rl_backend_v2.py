@@ -370,9 +370,19 @@ def audit(np, ids, obs, actions_so_far):
         cid = int(cards[i, 0]) * 256 + int(cards[i, 1])
         shown.append(dict(row=int(i), location='deck' if int(cards[i, 2]) == DECK else 'hand', card_id=cid, code=ids.get(cid, 0),
                           origin='selection_prompt' if cid in action_ids else 'unverified'))
+    # 2026-12-14 (user: 「続けて」 after experiments/visibility-audit-20261214): the two 'clear exposure' stops of 12-13/14 were
+    # an opponent whose hand had grown to 17-18 cards (増殖するＧ / マルチャミー・フワロス draws on the learner's turn 1)
+    # being shown in full by キラーチューン・ロタリー ② 「相手の手札を全て確認する」 (a legal reveal, ~2 decisions). When the
+    # shown cards are exactly every opponent hand row of the observation (no deck card, no hidden hand card), it is such a
+    # full-hand confirmation: recorded (origin 'full_hand_confirm'), not a stop. Every other case is unchanged.
+    opp_hand_rows = int(((cards[:, 4] == 1) & (cards[:, 2] == HAND)).sum())
+    full_hand = bool(shown) and all(c['location'] == 'hand' for c in shown) and len(shown) == opp_hand_rows
     reason = None
     if shown and actions_so_far == 0:
         reason = 'opponent hand/deck identity visible before any action of the episode'
+    elif len(shown) > MAX_VISIBLE and full_hand:
+        for c in shown:
+            c['origin'] = 'full_hand_confirm'
     elif len(shown) > MAX_VISIBLE:
         reason = f'{len(shown)} opponent hand/deck identities visible at once'
     return shown, reason
