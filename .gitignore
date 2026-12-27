@@ -20,14 +20,12 @@
 !**/*.patch
 !**/*.diff
 !**/*.ydk
-!**/*.npz
 !**/*.conf
 !**/*.cmake
 !**/*.toml
 !**/*.cfg
 !**/*.yml
 !**/*.yaml
-!**/*.jsonl
 !**/CMakeLists.txt
 !**/Makefile
 !**/LICENSE*
@@ -129,3 +127,17 @@ Thumbs.db
 !/experiments/artmage-rl-training-20261112/train/progress.json
 !/experiments/artmage-rl-training-20261112/eval/battles/policies.json
 !**/replay.json
+
+# Generated caches, temporary outputs, large datasets, and Arena runtime assets (2026-12-27)
+**/tmp/
+**/.tmp/
+**/tmp-arena/
+**/cache/
+**/out/cache/
+*.thumbs.npz
+*.npz
+/experiments/**/*.jsonl
+*.jsonl.gz
+/duel_arena/card_images/
+/duel_arena/training-games/
+/duel_arena/.tmp/

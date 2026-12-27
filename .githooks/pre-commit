@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT="$(git rev-parse --show-toplevel)"
+if [ -f "$ROOT/scripts/git_pre_commit_check.py" ]; then
+  exec python3 "$ROOT/scripts/git_pre_commit_check.py"
+fi
+
+HOOK_PARENT="$(cd "$(dirname "$0")/.." && pwd)"
+if [ -f "$HOOK_PARENT/scripts/git_pre_commit_check.py" ]; then
+  exec python3 "$HOOK_PARENT/scripts/git_pre_commit_check.py"
+fi
+
+while IFS= read -r line; do
+  case "$line" in
+    "worktree "*)
+      wt="${line#worktree }"
+      if [ -f "$wt/scripts/git_pre_commit_check.py" ]; then
+        exec python3 "$wt/scripts/git_pre_commit_check.py"
+      fi
+      ;;
+  esac
+done < <(git worktree list --porcelain)
+
+echo "[pre-commit] scripts/git_pre_commit_check.py が見つからないためコミットを中止しました" >&2
+exit 1
