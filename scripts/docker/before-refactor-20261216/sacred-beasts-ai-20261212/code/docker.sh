@@ -1,0 +1,68 @@
+#!/bin/bash
+# 2026-12-12 三幻魔 (SacredBeasts) runner (user: 「さんげんまの学習をする」) = artmage-ai-20261128/code/docker-mixia.sh with:
+#   engine decks = ../engine-decks (engine-decks-20261208 + SacredBeasts.ydk from sacred-beasts-openings-20261211),
+#   native = announce-race-native-20261211/train/native (リプロドクス race declaration; sha 4e71e350…), this root writable.
+# 2026-11-28 Artmage (new list) runner, from the Dracotail one = card-expansion-20261119/code/docker.sh (all-card vocab, CAP 20000) plus:
+#   the new decks assets/deck/opponents-20261128/{Artmage,BrandedDracotail}.ydk mounted as the engine decks (Artmage also
+#   over the deck_copy pin path), code/artmage_pins.py (new Artmage deck hash) over the card-expansion pins, this root writable.
+# docker-alldecks.sh (2026-12-07, user: 「5デッキのローテーションで動かしてみたい」): same, but the whole engine decks folder is
+#   replaced by lddm-ai-20261205/engine-decks/ (identical new-list Artmage/BrandedDracotail + Clown/Elfnotes/SkyStriker +
+#   LightDarkDarkMagician.ydk), so Clown and LDDM can be opponents (as four-deck-rl-20261129/code/docker-alldecks.sh).
+# docker-mixia.sh (2026-12-11, adopted Dracotail s0130 plays the Mixia list): docker-alldecks.sh with the engine decks folder =
+#   assets/deck/engine-decks-20261208 (BrandedDracotail = opponents-20261208 Mixia list; the other 5 files identical).
+# Usage: [GPU=1] [DETACH=1] [NAME=x] code/docker.sh <script> <args>
+# Mounts runtime-overlay/{card-scripts,locale}, vocab/code_list-all.txt, and expanded model code read-only
+# over the legacy runtime paths inside the container without modifying any original files on disk.
+set -euo pipefail
+REPO=/home/ubuntu/Documents/Codex/2026-11-12/https-github-com-taiki-honjo-yugioh/.yugioh-ai
+COMPAT=/home/hatk8/projects/yugioh-ai
+A=$REPO/experiments/artmage-autonomous-university-gpu-20261112
+B=$REPO/experiments/newdecks-rl-20261116
+EXP=$REPO/experiments/card-expansion-20261119
+N=$REPO/experiments/sacred-beasts-ai-20261212
+YDK=$REPO/assets/deck/opponents-20261128/BrandedDracotail.ydk
+AYDK=$REPO/assets/deck/opponents-20261128/Artmage.ydk
+DECKS=experiments/meta-opponents-20261107/run-20261107-224631/decks
+FIXED_SO=$REPO/experiments/announce-race-native-20261211/train/native/ygopro_ygoenv.cpython-312-x86_64-linux-gnu.so
+
+CPUS=${CPUS:-4}
+GPU=${GPU:-0}
+if [ "$GPU" = "1" ]; then
+  DEV="--device /dev/kfd --device /dev/dri --group-add 993 --group-add 44"
+  PLAT=""
+else
+  DEV=""
+  PLAT="cpu"
+fi
+
+mkdir -p "$N/tmp/jax-compilation-cache" "$N/tmp/cache"
+
+exec docker run ${DETACH:+-d} --rm --init --name "sb1212-${NAME:-job}" \
+  --memory=${MEM:-14G} --memory-swap=${MEM:-14G} --cpus="$CPUS" --security-opt seccomp=unconfined \
+  --user "$(id -u):$(id -g)" $DEV \
+  -v "$REPO:$COMPAT:ro" \
+  -v "$REPO:$REPO:ro" \
+  -v "$N:$N:rw" -v "$N:$COMPAT/experiments/sacred-beasts-ai-20261212:rw" -v "$N/tmp:/tmp:rw" \
+  -v "$N/engine-decks:$REPO/$DECKS:ro" -v "$N/engine-decks:$COMPAT/$DECKS:ro" \
+  -v "$AYDK:$COMPAT/experiments/artmage-parallel-20261110/decks/Artmage.ydk:ro" \
+  -v "$EXP/runtime-overlay/card-scripts:$A/runtime/card-scripts:ro" \
+  -v "$EXP/runtime-overlay/locale:$A/runtime/agent/assets/locale:ro" \
+  -v "$EXP/vocab/code_list-all.txt:$REPO/experiments/meta-opponents-20261107/run-20261107-224631/code_list.txt:ro" \
+  -v "$REPO/experiments/artmage-ai-20261128/code/artmage_pins.py:$A/code/artmage_pins.py:ro" \
+  -v "$EXP/code/artmage_entry.py:$A/code/artmage_entry.py:ro" \
+  -v "$EXP/code/compat:$A/code/compat:ro" \
+  -v "$FIXED_SO:$A/runtime/agent/ygoenv/ygoenv/ygopro/ygopro_ygoenv.cpython-312-x86_64-linux-gnu.so:ro" \
+  -v "/home/ubuntu/.local/opt/ygo-ai-univ:/home/ubuntu/.local/opt/ygo-ai-univ:ro" \
+  -e JAX_PLATFORMS="$PLAT" -e XLA_PYTHON_CLIENT_PREALLOCATE=false -e OMP_NUM_THREADS=2 -e OPENBLAS_NUM_THREADS=2 -e MALLOC_ARENA_MAX=2 \
+  -e PYTHONDONTWRITEBYTECODE=1 -e HOME=/tmp -e XDG_CACHE_HOME=/tmp/cache -e TF_CPP_MIN_LOG_LEVEL=2 \
+  -e JAX_COMPILATION_CACHE_DIR=/tmp/jax-compilation-cache -e JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS=1 \
+  -e ARTMAGE_PRIVATE_RUNTIME="$A/runtime" -e ARTMAGE_COMPAT_CODE="$A/code/compat" -e ELF_ROOT="$B" \
+  -e CARD_EXP_ROOT="$EXP" -e CARD_EXP_VOCAB="$EXP/vocab/code_list-all.txt" \
+  -e DRACOTAIL_ROOT="$REPO/experiments/dracotail-ai-20261128" -e SKYSTRIKER_ROOT="$REPO/experiments/skystriker-ai-20261115" \
+  -e ARTMAGE_NATIVE_SHA256=4e71e350165f6d44b4491e849c9a0f18a52ef25bbb2cff108ed9e5f30f2e4180 \
+  -e ARTMAGE_CARDS_CDB_SHA256=35dd93dddcf259dc02c4984104c9f3db1185ba7e0399a522287148a255acf048 \
+  -e PYTHONUSERBASE=/home/ubuntu/.local/opt/ygo-ai-univ/container-site/gpu-run/userbase \
+  -e PYTHONPATH="$A/code/stubs" \
+  -w "$N" \
+  rocm/jax:rocm10.1.0_ubuntu24.04_py3.12_jax_release_0.11.1 \
+  python3 -B -u "$@"
