@@ -39,6 +39,21 @@ WORK=experiments/<新しいフォルダ> PREFIX=<名前の頭> NAME=probe1 CPUS=
 既定のデッキ `engine-decks-20261215` は、エルフェンノーツだけ新リスト（−1 キラーチューン・プレイリスト、+1 幽鬼うさぎ）。
 ほかのデッキは `sacred-beasts-ai-20261212/engine-decks` と同じ。
 
+## 別の worktree から使う（2026-12-27）
+
+`git worktree` で切った作業ツリーでも、その中の `scripts/docker/*.sh`・`duel_arena/run_arena.sh` をそのまま呼べる。
+
+- コード・`WORK` の範囲・`resource_guard.py`・`gate.py` は、呼んだスクリプトのある worktree のもの。`WORK` はその worktree の中に置く。
+- 実際にコンテナを起動する worktree は `/tmp` の下に作らない（コンテナの `/tmp` は `WORK` の中に差し替わる）。
+- 未追跡の資産（ネイティブ・ランタイム・カード拡張など）は、worktree にあればそれを、なければ共有資産ルートのものを使う。共有資産ルートは
+  環境変数 `YGO_ASSET_ROOT`、既定はメイン作業ツリー。どちらにもなければ終了コード 2。
+- 学習・台本: 共有資産ルートを同じ絶対パスに読み取り専用で載せる。**メイン作業ツリーの絶対パスを直接書いたスクリプト（`elf_train.py` など）は、
+  worktree ではなくメイン作業ツリーのコードを読む。**
+- アリーナ: 資産が 1 つでも足りなければ、共有資産ルートの `experiments/`・`references/` を丸ごと重ねる（worktree 側の `experiments/` の変更は見えない）。
+  `PORT=8799 duel_arena/run_arena.sh` のように、使用中でないポートを選ぶ。対局の記録は worktree の `duel_arena/training-games/` に残る。
+- `GPU=1` の学習は、メイン作業ツリーから始める。`gate.py`・`verify.py` は worktree の中の手本・エンジンだけを見るので、未追跡の資産がない
+  worktree では検査証を作れず、終了コード 78 で止まる。
+
 ## 共通リソースガード（2026-12-24）
 
 複数のスレッドが同時に重い処理を始めても、ホストのメモリを使い切らないための起動チェック。`train_container.sh`・`probe_container.sh`・

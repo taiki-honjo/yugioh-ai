@@ -568,5 +568,115 @@ class Scripts(GuardCase):
             self.assertEqual(r.returncode, rc, r.stderr)
 
 
+class Worktree(GuardCase):
+    """別の worktree（未追跡ファイルなし）から起動したとき。コードは worktree、未追跡の資産は共有資産ルートのものを使う。"""
+    SO = 'ygopro_ygoenv.cpython-312-x86_64-linux-gnu.so'
+    RUN = 'experiments/meta-opponents-20261107/run-20261107-224631'
+    AREA = 'experiments/artmage-autonomous-university-gpu-20261112'
+    EXP = 'experiments/card-expansion-20261119'
+    TRACKED = ('scripts/docker/train_container.sh', 'scripts/docker/probe_container.sh', 'scripts/docker/resource_guard.py', 'duel_arena/run_arena.sh')
+    TREE = (f'{RUN}/decks/x.ydk', f'{RUN}/code_list.txt', 'experiments/artmage-parallel-20261110/decks/Artmage.ydk', f'{AREA}/code/artmage_pins.py',
+            f'{AREA}/code/artmage_entry.py', f'{AREA}/code/compat/x.py', 'assets/deck/engine-decks-20261215/x.ydk', 'assets/deck/engine-decks-20261208/x.ydk',
+            'assets/deck/opponents-20261128/Artmage.ydk', 'references/x.md', 'duel_arena/card_data/manifest.json')
+    ASSETS = (f'{AREA}/runtime/agent/ygoenv/ygoenv/ygopro/{SO}', f'{AREA}/runtime/agent/assets/locale/x', f'{AREA}/runtime/card-scripts/c1.lua',
+              f'{EXP}/runtime-overlay/locale/ja/cards.cdb', f'{EXP}/runtime-overlay/card-scripts/c1.lua', f'{EXP}/vocab/code_list-all.txt',
+              f'{EXP}/code/artmage_entry.py', f'{EXP}/code/compat/x.py', f'experiments/announce-race-native-20261211/train/native/{SO}',
+              f'experiments/arena-fixture-draw-native-20261227/arena/native/{SO}', 'experiments/artmage-ai-20261128/code/artmage_pins.py',
+              'experiments/newdecks-rl-20261116/ADOPTED.dracotail.json', 'experiments/dracotail-ai-20261128/ADOPTED.json',
+              'experiments/skystriker-ai-20261115/run-20261115b/checkpoints/x', 'duel_arena/card_images/1.jpg', 'duel_arena/card_data/ja-latest-cards.cdb')
+
+    def setUp(self):
+        super().setUp()
+        self.wt, self.main = self.d.resolve() / 'wt', self.d.resolve() / 'main'
+        for root, files in ((self.wt, self.TREE), (self.main, self.TREE + self.ASSETS)):
+            for f in files:
+                self.put(root / f)
+            for f in self.TRACKED:
+                self.put(root / f, (REPO / f).read_text())
+        self.put(self.wt / 'scripts/verify/gate.py', '')
+        self.work = self.wt / 'experiments/new'
+        for d in ('tmp', 'tmp-arena'):  # 実際の起動では mkdir -p される
+            (self.work / d).mkdir(parents=True)
+        self.env.update(YGO_ASSET_ROOT=str(self.main))
+
+    def put(self, path, text='x'):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+
+    def docker_args(self, script, root=None, **env):
+        (self.d / 'run.json').unlink(missing_ok=True)
+        r = self.run_(['bash', str((root or self.wt) / script), 'x.py'], **{'WORK': str(self.work), 'MEM': '3G', 'CPUS': '1', **env})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return json.loads((self.d / 'run.json').read_text())
+
+    def mounts(self, args):
+        """{載せる先: 元}。docker は深さの順に載せるので、読み取り専用の親の中に載せる先がなければ起動に失敗する。"""
+        rows = [args[i + 1].split(':') for i, a in enumerate(args) if a == '-v']
+        out = {dst: src for src, dst, *_ in rows}
+        self.assertEqual(len(out), len(rows), '同じ場所に 2 回載せている')
+        for dst, src in out.items():
+            self.assertTrue(Path(src).exists(), src)
+            parents = [p for p in out if p != '/tmp' and dst.startswith(p + '/')]  # /tmp は書き込めるので別（このテストの置き場所でもある）
+            if parents:
+                p = max(parents, key=len)
+                self.assertTrue((Path(out[p]) / dst[len(p) + 1:]).exists(), f'{dst} が {out[p]} にない')
+        return out
+
+    def test_containers(self):
+        for script, native in (('train_container.sh', 'announce-race-native-20261211/train'), ('probe_container.sh', 'arena-fixture-draw-native-20261227/arena')):
+            with self.subTest(script):
+                args = self.docker_args(f'scripts/docker/{script}')
+                m = self.mounts(args)
+                self.assertEqual((m[str(self.wt)], m[str(self.main)], m[str(self.work)]), (str(self.wt), str(self.main), str(self.work)))
+                self.assertEqual(m[f'{self.main}/{self.TREE_SO}'], f'{self.main}/experiments/{native}/native/{self.SO}')
+                for root in (self.wt, self.main):  # 直接パスを書いたスクリプトも、worktree のスクリプトも、同じデッキを読む
+                    self.assertEqual(m[f'{root}/{self.RUN}/decks'], f'{self.wt}/assets/deck/engine-decks-20261215')
+                for x in args:
+                    if x.startswith(('ARTMAGE_PRIVATE_RUNTIME=', 'CARD_EXP_ROOT=', 'ELF_ROOT=', 'DRACOTAIL_ROOT=', 'SKYSTRIKER_ROOT=')):
+                        self.assertTrue(x.split('=')[1].startswith(f'{self.main}/'), x)
+                r = self.run_(['bash', str(self.wt / 'scripts/docker' / script), 'x.py'], WORK=str(self.main / 'experiments/new'))
+                self.assertEqual(r.returncode, 2)  # 書き込めるのは自分の worktree の中だけ
+                self.assertIn(f'must be inside {self.wt}', r.stderr)
+
+    TREE_SO = f'{AREA}/runtime/agent/ygoenv/ygoenv/ygopro/{SO}'
+
+    def test_own_assets_come_first(self):
+        so = f'experiments/announce-race-native-20261211/train/native/{self.SO}'
+        self.put(self.wt / so)
+        m = self.mounts(self.docker_args('scripts/docker/train_container.sh'))
+        self.assertEqual(m[f'{self.main}/{self.TREE_SO}'], f'{self.wt}/{so}')
+        for f in self.ASSETS:
+            self.put(self.wt / f)
+        for script in ('scripts/docker/train_container.sh', 'scripts/docker/probe_container.sh', 'duel_arena/run_arena.sh'):
+            with self.subTest(script):  # 全部そろっていれば共有資産ルートは出てこない（メイン作業ツリーと同じ）
+                self.assertNotIn(str(self.main), ' '.join(self.docker_args(script)))
+
+    def test_missing_assets_stop(self):
+        for script in ('scripts/docker/train_container.sh', 'scripts/docker/probe_container.sh', 'duel_arena/run_arena.sh'):
+            with self.subTest(script):
+                r = self.run_(['bash', str(self.wt / script), 'x.py'], WORK=str(self.work), YGO_ASSET_ROOT=str(self.d / 'none'))
+                self.assertEqual(r.returncode, 2, r.stderr)
+                self.assertIn('YGO_ASSET_ROOT', r.stderr)
+                self.assertFalse((self.d / 'run.json').exists())
+
+    def test_arena(self):
+        runtime = f'{self.AREA}/runtime'
+        for _ in range(2):  # 2 回目（載せる先を作った後）も同じ
+            m = self.mounts(self.docker_args('duel_arena/run_arena.sh', PORT='8799'))
+            self.assertNotIn(f'{self.wt}/experiments', m)  # experiments/ 全体は重ねない（追跡済みコードを隠さない）
+            self.assertEqual(m[f'{self.wt}/{runtime}'], f'{self.main}/{runtime}')
+            self.assertEqual(m[f'{self.wt}/duel_arena'], f'{self.wt}/duel_arena')
+            self.assertEqual(m[f'{self.wt}/duel_arena/card_images'], f'{self.main}/duel_arena/card_images')
+            self.assertEqual(m[f'{self.wt}/{self.TREE_SO}'], f'{self.main}/experiments/arena-fixture-draw-native-20261227/arena/native/{self.SO}')
+        main = self.docker_args('duel_arena/run_arena.sh', root=self.main)
+        self.assertNotIn(f'{self.main}/{runtime}', self.mounts(main))
+        # マウント先がシンボリックリンクなら拒否する（ツリー外への作成を防ぐ）
+        (self.wt / 'duel_arena/card_data/ja-latest-cards.cdb').unlink(missing_ok=True)
+        (self.wt / 'duel_arena/card_data/ja-latest-cards.cdb').symlink_to(self.d / 'outside.cdb')
+        r = self.run_(['bash', str(self.wt / 'duel_arena/run_arena.sh')], PORT='8799', YGO_ASSET_ROOT=str(self.main))
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertFalse((self.d / 'outside.cdb').exists())
+
+
 if __name__ == '__main__':
     unittest.main()

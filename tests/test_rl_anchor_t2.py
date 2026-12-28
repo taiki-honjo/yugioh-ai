@@ -63,6 +63,7 @@ def cfg_of(c2=None, phases=None, skip=True, distill=False):
 
 
 class Files(unittest.TestCase):
+    @unittest.skipUnless(ELF_TRAIN.is_file() or not (REPO / '.git').is_file(), f'未追跡の {ELF_TRAIN.relative_to(REPO)} がない（linked worktree）')
     def test_elf_train_unchanged(self):
         self.assertEqual(sha(ELF_TRAIN), ELF_TRAIN_SHA)
 

@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -35,6 +36,11 @@ PROBE_LAUNCHERS = {'experiments/curtain-yummy-openings-20261222/phases/run.sh': 
                    'experiments/yummy-map40b-20261223/phases/run.sh': (FROZEN / 'launchers/map40b-phases-run.sh', ''),
                    'experiments/yummy-map40b-20261223/train_map40b/gen/run_gen.sh': (FROZEN / 'launchers/map40b-run_gen.sh', '')}
 LAUNCHERS = {**CF_LAUNCHERS, **PROBE_LAUNCHERS}
+COMMON = ('scripts/docker/train_container.sh', 'scripts/docker/probe_container.sh')  # 共通入口。クリーンな worktree にもある
+# experiments/ の独自ランチャーは未追跡。linked worktree（.git がファイル）で 1 本もないときだけ飛ばす（メインツリーでの欠損は失敗させる）
+IS_LINKED_WORKTREE = (REPO / '.git').is_file()
+HAVE = any((REPO / f).exists() for f in LAUNCHERS)
+needs_experiments = unittest.skipUnless(HAVE or not IS_LINKED_WORKTREE, '未追跡の experiments/ の独自ランチャーがない（linked worktree）')
 
 # ---- 走査の除外（1 ファイルずつ、理由付き）。新しいランチャーはここに足さず、ガードを通す ---------------------------------------
 OLD = '2026-12-16 以前の凍結ランチャー。当時の環境の再現用'
@@ -187,7 +193,40 @@ class LauncherCase(RG.GuardCase):
     def launch(self, f, *args, **env):
         return self.run_(['bash', str(REPO / f), 'x.py', *args], **env)
 
+    def work(self):
+        """共通入口の WORK。リポジトリの中でなければならない。"""
+        d = Path(tempfile.mkdtemp(prefix='.guard-test-', dir=REPO / 'tests'))
+        self.addCleanup(shutil.rmtree, d)
+        return str(d)
 
+
+class TestCommonLaunchers(LauncherCase):
+    """共通入口がガードを通り、拒否されたら起動しない。未追跡のファイルは使わない。"""
+
+    def test_allowed_and_refused(self):
+        work = self.work()
+        for f in COMMON:
+            with self.subTest(f):
+                self.clear()
+                self.host(32000, 26000)
+                r = self.launch(f, 'a b', NAME='t', WORK=work, CPUS='2', MEM='3G')
+                self.assertEqual((r.returncode, self.requests()), (0, [('allowed', 'elf-t')]), r.stderr)
+                self.assertEqual(self.runs()[0][-3:], ['python3', 'x.py', 'a b'] if 'probe' in f else ['-u', 'x.py', 'a b'])
+                self.clear()
+                self.host(32000, 5000)  # 起動後に 4096 MiB 残らない
+                r = self.launch(f, NAME='t', WORK=work, CPUS='2', MEM='3G')
+                self.assertEqual((r.returncode, r.stdout, self.runs(), self.requests()), (75, '', [], [('refused', 'elf-t')]), r.stderr)
+                self.assertIn('起動を拒否', r.stderr)
+                self.host(32000, 18000)  # 空きはあるが、GPU 学習と並行する合計を超える
+                self.containers(dict(name='train', mem=14000, used=10000, gpu=True), dict(name='side', mem=3000, cpus=3))
+                r = self.launch(f, NAME='t', WORK=work, CPUS='2', MEM='3G')
+                self.assertEqual((r.returncode, self.runs()), (75, []), r.stderr)
+                self.assertIn('並行する CPU ジョブ', r.stderr)
+                self.containers()
+                self.assertFalse(self.reservations())
+
+
+@needs_experiments
 class TestLaunchers(LauncherCase):
     def test_the_same_docker_arguments_as_before(self):
         """控えを元の場所にあるものとして動かし（bash -c の $0）、引数と回数を比べる。"""
@@ -270,6 +309,7 @@ class TestLaunchers(LauncherCase):
                 self.assertEqual(len(self.runs()), 1)
 
 
+@needs_experiments
 class TestDrivers(LauncherCase):
     """呼び出し側から本物のランチャーを動かす。二重に予約すると、2 回目の check が同じ名前で拒否される。"""
     DRIVE = '''
@@ -344,9 +384,10 @@ class TestSettings(LauncherCase):
 
     def test_a_launcher_cannot_loosen_it(self):
         env = {k: v for k, v in self.env.items() if not k.startswith('YGO_GUARD_')}
-        for f in LAUNCHERS:
+        work = self.work()
+        for f in (*COMMON, *(LAUNCHERS if HAVE else ())):  # 独自ランチャーは自分で WORK を決める
             with self.subTest(f):
-                r = subprocess.run(['bash', str(REPO / f), 'x.py'], env={**env, 'NAME': 'guard-test', 'YGO_GUARD_MIN_FREE_MIB': '0'}, capture_output=True,
+                r = subprocess.run(['bash', str(REPO / f), 'x.py'], env={**env, **({'WORK': work} if f in COMMON else {}), 'NAME': 'guard-test', 'YGO_GUARD_MIN_FREE_MIB': '0'}, capture_output=True,
                                    text=True, stdin=subprocess.DEVNULL, timeout=60)
                 self.assertEqual((r.returncode, self.runs()), (75, []), r.stderr)
 

@@ -5,7 +5,6 @@
 本物の train_container.sh を動かす。検査証は本物の verify.py で作る（項目 4 の再生だけ、合格を返す偽物にする）。
 """
 import ast
-import difflib
 import importlib.util
 import json
 import os
@@ -517,11 +516,13 @@ class TestRequire(GateCase):
 class TestCompatibility(unittest.TestCase):
     """導入前の起動スクリプト（v_gate0）と同じ動きを保つ。"""
 
-    def test_only_the_gate_was_added(self):
-        diff = [x for x in difflib.ndiff(OLD.read_text().splitlines(), (REPO / LAUNCHER).read_text().splitlines()) if x[0] in '+-']
-        self.assertEqual([x[0] for x in diff], ['+', '+'])
-        self.assertTrue(diff[0].startswith('+ # 学習前ゲート'))
-        self.assertEqual(diff[1], '+ python3 -I "$REPO/scripts/verify/gate.py" --work "$N" --gpu "$GPU" -- "$@" </dev/null')
+    def test_gate_and_pins(self):
+        """ゲートの位置と、ほかのコードが正規表現で読む固定値の行。docker の引数が同じことは test_dryrun_is_byte_identical で確かめる。"""
+        old, new = (p.read_text().splitlines() for p in (OLD, REPO / LAUNCHER))
+        self.assertEqual(new.count('python3 -I "$REPO/scripts/verify/gate.py" --work "$N" --gpu "$GPU" -- "$@" </dev/null'), 1)
+        for k in ('FIXED_SO=', 'ARTMAGE_NATIVE_SHA256=', 'ARTMAGE_CARDS_CDB_SHA256='):
+            first = [next(x for x in lines if k in x) for lines in (old, new)]
+            self.assertEqual(*first)
         text = (REPO / LAUNCHER).read_text()
         self.assertLess(text.index('exit 0\nfi\n'), text.index('gate.py'))
         self.assertLess(text.index('gate.py" --work'), text.index('"$GUARD" check'))
@@ -531,6 +532,8 @@ class TestCompatibility(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
     def test_dryrun_is_byte_identical(self):
+        if f'\nREPO={REPO}\n' not in OLD.read_text():
+            self.skipTest('控えはメイン作業ツリーの絶対パスでしか動かない（worktree での引数は tests/test_resource_guard.py の Worktree）')
         env = {k: v for k, v in os.environ.items() if k not in ('WORK', 'NAME', 'PREFIX', 'MEM', 'CPUS', 'GPU', 'DETACH', 'DRYRUN', 'PASS_ENV', 'ENGINE_DECKS')}
         run = 'experiments/yummy-map40b-20261223/train_map40b'
         for name, kw in (('既定', dict(WORK='experiments/x')), ('GPU', dict(WORK=run, GPU='1', CPUS='28', MEM='26G', NAME='a', PREFIX='b')),
