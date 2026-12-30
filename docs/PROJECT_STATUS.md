@@ -16,6 +16,7 @@
 
 | チャット | 引き継ぎ | 内容 |
 |---|---|---|
+| 開発基盤 | [開発基盤](development/workflow.md) | Git・CI・Lint・オーケストレーション・資源管理 |
 | [遊戯王AI｜学習基盤](t3-thread://v2/3d6256e8-4e79-4f37-93ee-d3c204e05b04/thread:mcp:48ddf0b2-c999-4c02-a599-025c082472bf:yugioh-split-20261221-13:1) | [学習基盤](development/training.md) | PPO・蒸留・速度検証 |
 | [遊戯王AI｜アリーナ](t3-thread://v2/3d6256e8-4e79-4f37-93ee-d3c204e05b04/thread:mcp:48ddf0b2-c999-4c02-a599-025c082472bf:yugioh-split-20261221-13:2) | [アリーナ](development/arena.md) | 観戦・UI・モデル管理 |
 | [遊戯王AI｜対戦エンジン](t3-thread://v2/3d6256e8-4e79-4f37-93ee-d3c204e05b04/thread:mcp:48ddf0b2-c999-4c02-a599-025c082472bf:yugioh-split-20261221-13:3) | [対戦エンジン](development/engine.md) | カード処理・ルール・再現テスト |
@@ -31,4 +32,4 @@
 | [AI育成｜六花](t3-thread://v2/3d6256e8-4e79-4f37-93ee-d3c204e05b04/thread:mcp:753129a2-96f1-4bbd-98f9-9b24cd697a55:yugioh-add-rikka-vsk9-20261226:0) | [六花](decks/rikka.md) | PDF＋ミクシィア。先攻手本15本の再生一致、後手2局面で勝利確認。未学習 |
 | [AI育成｜VSK9](t3-thread://v2/3d6256e8-4e79-4f37-93ee-d3c204e05b04/thread:mcp:753129a2-96f1-4bbd-98f9-9b24cd697a55:yugioh-add-rikka-vsk9-20261226:1) | [VSK9](decks/vsk9.md) | PDF＋ミクシィア。先攻手本15本の再生一致、後手2局面で勝利確認。未学習 |
 
-同じ作業場所を共有する。統括は依頼内容と担当資料を照合し、必要な担当に目的・範囲・検証条件を渡す。担当は作業後に担当資料へ日付、結果、根拠、未決事項を追記する。統括は進捗と学習予定を更新する。チャット間の会話は自動同期されない。
+統括への一括依頼も担当への直接相談も可能。受付元が[担当の選定と結果の取りまとめ](../ORCHESTRATION.md#routing)を行う。会話は自動同期されないため、継続時は担当資料と対象版を確認する。
