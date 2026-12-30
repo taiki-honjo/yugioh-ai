@@ -72,7 +72,7 @@ class LintChangedPythonTest(unittest.TestCase):
 
     def test_selects_only_live_python_in_target_dirs(self):
         wanted = ['duel_arena/server.py', 'scripts/a b.py', 'scripts/docker/guard.py',
-                  'scripts/v_tool.py', 'scripts/verify/日本語.py', 'tests/test_a.py']
+                  'scripts/v_tool.py', 'scripts/verify/日本語.py', 'tests/test_a.py', 'tests/v_new/test_a.py']
         ignored = ['experiments/x/scripts/a.py', 'root.py', 'scripts_old/a.py', 'scripts/run.sh',
                    'scripts/a.pyc.txt', 'scripts/docker/before-refactor-20261216/x/code/p.py',
                    'scripts/v_pre_t2anchor/rl_anchor.py', 'scripts/verify/v_gate0/verify/verify.py']
@@ -126,6 +126,16 @@ class LintChangedPythonTest(unittest.TestCase):
         self.write('scripts/b.py', 'x = 2\n')
         self.assertEqual(self.listed('--staged'), ['scripts/a.py'])
         self.assertEqual(self.listed(), ['scripts/a.py', 'scripts/b.py'])
+
+    def test_parent_directory_symlink_is_excluded(self):
+        outside = self.root.parent / 'outside'
+        outside.mkdir()
+        (outside / 'leak.py').write_text('x = 1\n')
+        self.write('scripts/sub/leak.py')
+        self.git('add', 'scripts/sub/leak.py')
+        shutil.rmtree(self.root / 'scripts/sub')
+        (self.root / 'scripts/sub').symlink_to(outside)
+        self.assertEqual(self.listed('--staged'), [])
 
     def test_no_targets_succeeds_without_running_ruff(self):
         log = self.fake_ruff(1)
@@ -182,6 +192,7 @@ class LintConfigTest(unittest.TestCase):
         self.assertEqual(flow['permissions'], {'contents': 'read'})
         steps = flow['jobs']['ruff-changed']['steps']
         checkout = next(s for s in steps if s.get('uses') == 'actions/checkout@v4')
+        self.assertEqual(checkout['with']['ref'], '${{ github.event.pull_request.head.sha }}')
         self.assertEqual(checkout['with']['fetch-depth'], '0')
         for step in steps:
             self.assertNotIn('${{', step.get('run', ''))

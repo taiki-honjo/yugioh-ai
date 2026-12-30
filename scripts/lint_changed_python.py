@@ -19,8 +19,8 @@ import subprocess
 import sys
 
 TARGET_DIRS = ('scripts/', 'tests/', 'duel_arena/')
-# Frozen copies kept for comparison: scripts/docker/before-refactor-*/, scripts/v_pre_*/, scripts/verify/v_*/
-FROZEN_DIR = re.compile(r'(^|/)(before-refactor-|v_)[^/]*/')
+# Frozen copies kept for comparison only under known frozen paths.
+FROZEN_DIR = re.compile(r'^(scripts/docker/before-refactor-[^/]+/|scripts/v_pre_[^/]+/|scripts/verify/v_[^/]+/)')
 DIFF = ('diff', '--name-only', '--diff-filter=ACMRT', '-z')
 
 
@@ -46,6 +46,16 @@ def is_target(path: str) -> bool:
     return path.startswith(TARGET_DIRS) and path.endswith('.py') and not FROZEN_DIR.search(path)
 
 
+def has_symlink(root: Path, rel: str) -> bool:
+    """Return True if the path or any parent directory inside root is a symlink."""
+    cur = root
+    for part in Path(rel).parts:
+        cur = cur / part
+        if cur.is_symlink():
+            return True
+    return False
+
+
 def changed_files(root: Path, base: str | None, head: str, staged: bool) -> list[str]:
     if base is not None:
         # Three dots: ignore commits that landed on the base branch after the PR forked.
@@ -55,8 +65,8 @@ def changed_files(root: Path, base: str | None, head: str, staged: bool) -> list
     else:
         raw = git(root, *DIFF, 'HEAD', '--')
         raw += git(root, 'ls-files', '--others', '--exclude-standard', '-z')
-    # A symlink is not Python source itself, and may point outside the target directories.
-    return sorted(p for p in set(raw.split('\0')) if is_target(p) and not (root / p).is_symlink())
+    # Symlinks (including parent directory symlinks) may point outside the repository.
+    return sorted(p for p in set(raw.split('\0')) if is_target(p) and not has_symlink(root, p))
 
 
 def run_ruff(root: Path, files: list[str]) -> int:
