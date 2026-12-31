@@ -352,5 +352,72 @@ class CliTest(RunCase):
             R.main([str(self.root)])
 
 
+
+class FocusedRehearsalTest(RunCase):
+    """ppo_batch.extra_per_batch（scripts/rl_focus.py）のあるランの集計。"""
+    def setUp(self):
+        super().setUp()
+        self.set_batch(extra_per_batch=1)
+
+    def set_batch(self, **more):
+        cfg = dict(CONFIG, ppo_batch=dict(chunks=2, rehearsal_items=1, rehearsal_lambda=3.75, **more))
+        (self.run_dir / 'config.json').write_text(json.dumps(cfg))
+
+    def by_category(self, b, key):
+        return {c['category']: c[key] for c in b['categories']}
+
+    def test_draw_share_and_weight(self):
+        self.finished()
+        b = self.analyze()['minibatches']
+        # 2 本中 1 本が追加手本。通常手本は 2 本が半分ずつを分ける（repeat 3 は期待抽選比に効かない）
+        self.assertEqual(self.by_category(b, 'expected_draw_share'), {'base:none': 0.25, 'base:trap': 0.25, 'r7/split': 0.5})
+        g = b['extra_demos']
+        self.assertEqual((g['expected_draw_share'], g['draw_share'], g['draws'], g['labels']), (0.5, 0.5, 8, 8))
+        self.assertAlmostEqual(g['batch_weight'], (1 / 91 + 1 / 121) / 2)
+        self.assertAlmostEqual(g['label_share'], 2 / (91 + 121))
+        self.assertEqual(b['focused_rehearsal'], dict(batch=2, extra_per_batch=1, batches=8, as_configured=8, unclassified=0, mismatched=0))
+        text = R.render(self.analyze())
+        self.assertIn('設定どおりのバッチ 8/8', text)
+        self.assertEqual(self.analyze()['notes'], [])
+
+    def test_wrong_and_unclassified_batches_are_reported(self):
+        self.finished()
+        self.segment(3, [SHORT, batch(['b1', 'b2'], 250, 210, 1.0, [[0, 0, 10, 9]]), batch(['b1', '??'], 150, 91, 1.0, [[0, 0, 10, 9]]), LONG])
+        r = self.analyze()
+        f = r['minibatches']['focused_rehearsal']
+        self.assertEqual((f['batches'], f['as_configured'], f['mismatched'], f['unclassified']), (8, 6, 1, 1))
+        self.assertTrue(any('違う復習バッチ 1 件' in n for n in r['notes']))
+        self.assertTrue(any('確かめられない復習バッチ 1 件' in n for n in r['notes']))
+
+    def test_uniform_runs_keep_the_pool_share(self):
+        for more in ({}, dict(extra_per_batch=0)):
+            self.set_batch(**more)
+            self.finished()
+            b = self.analyze()['minibatches']
+            self.assertIsNone(b['focused_rehearsal'])
+            self.assertAlmostEqual(b['extra_demos']['expected_draw_share'], 3 / 5)
+            self.assertNotIn('重点学習', R.render(self.analyze()))
+
+    def test_bad_setting_is_noted(self):
+        self.set_batch(extra_per_batch=9)
+        self.finished()
+        r = self.analyze()
+        self.assertIsNone(r['minibatches']['focused_rehearsal'])
+        self.assertTrue(any('重点学習の設定を読めない' in n for n in r['notes']))
+
+    def test_train_split_validation_uses_validation_index(self):
+        val_rows = [dict(case_id='vb1', decisions=100, loss_steps=90, family='none')]
+        (self.root / 'demos/base/validation-index.json').write_text(json.dumps(val_rows))
+        cfg = dict(CONFIG, train_split='validation', ppo_batch=dict(chunks=2, rehearsal_items=1, rehearsal_lambda=3.75, extra_per_batch=1))
+        (self.run_dir / 'config.json').write_text(json.dumps(cfg))
+        for p in (self.run_dir / 'segments').glob('*'):
+            import shutil
+            shutil.rmtree(p)
+        self.segment(1, [batch(['vb1', 'x1'], 150, 91, 1.0, [[0, 0, 10, 9]])])
+        r = self.analyze()
+        f = r['minibatches']['focused_rehearsal']
+        self.assertEqual((f['batches'], f['as_configured'], f['unclassified'], f['mismatched']), (1, 1, 0, 0))
+
+
 if __name__ == '__main__':
     unittest.main()

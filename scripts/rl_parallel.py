@@ -36,6 +36,7 @@ import time
 import traceback
 from pathlib import Path
 
+import rl_focus
 import rl_speedup as SP
 import self_negate_guard
 
@@ -170,6 +171,9 @@ def make_collect_segment(V, n_slots, card_tables, clamps, deckmap):
     (set by the patched V.seat_for, read right after it, as natural_env reads it)."""
     draw_fn = {}
     guard = self_negate_guard.from_env()  # None unless YGO_SELF_NEGATE_GUARD is set (docs/self-negate-guard-2026-12-31.md)
+    caller = sys._getframe(1).f_globals
+    if caller.get('V') is V:  # elf_train, whose ElfTrainer is defined by now (docs/focused-rehearsal-2026-12-31.md)
+        rl_focus.install(caller)  # no-op unless config ppo_batch.extra_per_batch > 0
     if guard is not None and hasattr(V, 'battle'):
         V.battle = self_negate_guard.wrap_battle(V.battle)
 
