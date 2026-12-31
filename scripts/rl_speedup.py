@@ -27,6 +27,10 @@ Nothing here changes what is learned or what is checked; each piece is a cheaper
   7. release of a finished game: artmage_entry.release runs a full gc.collect() after every game (~0.9 s with the trainer's
      heap) only to make sure the native duel is gone. Here the duel count is checked first and the full collection runs
      only when a duel is still alive; the requirement (0 live duels after the release) is unchanged.
+  12. compact batches (2026-12-31, scripts/rl_compact.py, config speedup.compact_update; absent = nothing is replaced): the
+     encoder / actor / critic run only on the real steps, action rows, card rows and card ids of the PPO chunk and the
+     rehearsal batch instead of the padded [T, B] x 160 cards x 128 actions. Needs single_vjp. Same function and
+     gradient, different summation order (rounding-level differences, not bitwise).
 """
 import time
 from collections import Counter
@@ -56,11 +60,19 @@ def make_update_step(M, lam=None, split_clip=None):
         c_ppo, c_reh = split_clip
         if not (c_ppo > 0 and c_reh > 0):
             raise ValueError(f'split_clip limits must be positive, got {split_clip}')
+    # 12. compact batches: the config is read from the calling trainer (elf_train.py itself stays unchanged)
+    import rl_anchor
+    trainer = rl_anchor.trainer_globals(M)
+    compact = 'compact_update' in ((trainer.get('CFG') or {}).get('speedup') or {})
+    if compact:
+        import rl_compact
+        compact = rl_compact.install(M, trainer)
 
     def update_step(params, opt_state, batch_stats, chunk, reh, optimizer, n_sources):
         if n_sources != 1:
             assert lam_fixed is None, 'lam is only for the single-source step'
             assert split_clip is None, 'split_clip is only for the single-source step'
+            assert not compact, 'speedup.compact_update is only for the single-source step'
             return M.update_step(params, opt_state, batch_stats, chunk, reh, optimizer, n_sources)
         lam = M.CONFIG['rehearsal_lambda'] if lam_fixed is None else lam_fixed
         (loss, aux), g_ppo = jax.value_and_grad(M.ppo_loss, has_aux=True)(params, batch_stats, chunk)

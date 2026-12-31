@@ -300,6 +300,8 @@ def analyze_minibatches(run: Path, config: dict, log: dict, root: Path | None, n
     longest = (log['data'] or {}).get('max_length') or (max((c['length'] or 0 for c in cases.values()), default=0) if whole else None)
     reh_buckets = ([b for b in speed.get('reh_buckets') or [] if b < longest] + [longest]) if longest else None
     ppo_buckets = speed.get('ppo_buckets')
+    if speed.get('compact_update'):
+        notes.append('compact_update が有効: 充填率は LSTM の [長さ x 列数] の値。モデルの大半は詰めた手だけを計算するので、更新時間の目安には使えない')
     reh, ppo = Fill(), Fill()
     stat: dict[str, Counter] = defaultdict(Counter)
     share: Counter = Counter()

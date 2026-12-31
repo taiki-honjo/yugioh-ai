@@ -21,6 +21,7 @@ ASSETS = '共通入口が、未追跡の共有資産（cards.cdb・ネイティ�
 LAUNCHERS = '未追跡の experiments/ の独自ランチャーが必要'
 HOST = '共通入口が載せる /home/ubuntu/.local/opt がこのホストにしかない'
 JAX = 'JAX が必要（学習用コンテナで動かす）'
+NUMPY_ONLY = 'numpy が必要（学習用コンテナで動かす）'
 MAIN_TREE = 'メイン作業ツリーの絶対パスか未追跡の experiments/ が必要'
 
 # モジュール -> {CI で動かさない「クラス」または「クラス.テスト」: 理由}
@@ -49,6 +50,13 @@ SUITE: dict[str, dict[str, str]] = {
         'RealData': DEMOS,
         'Loss': JAX,
         'Skip': JAX,
+    },
+    'test_rl_compact': {
+        'Compact': NUMPY_ONLY,
+        'Same': JAX,
+        'Exact': JAX,
+        'Connect': NUMPY_ONLY,
+        'WrongModel': JAX,
     },
     'test_rl_eval_compare': {},
     'test_rl_run_report': {},
