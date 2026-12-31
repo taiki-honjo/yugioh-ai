@@ -6,16 +6,19 @@
 --a / --b には、評価ラン（evals/ に JSON が 1 つ）か evals/*.json を直接、シードごとに複数渡せる。差はすべて B − A。
 
 比較の前に条件差とデータ異常を調べ、「警告」に出す。--strict では、警告があれば比較せず終了コード 1 で終わる。
-  ・自陣無効化ガード（対局結果、config、stdout.log と eval-queue/worker*.out の起動記録）
-  ・相手の一覧とモデルハッシュ、評価したモデル、学習側デッキ、評価シード、組数、計算装置
+  ・自陣無効化ガード（対局結果と、その評価を担当したワーカーごとの起動記録）。差・ワーカー間の混在・記録なしを警告する。
+    ガードは有効なときだけ記録を残すので、無効だった評価は「確認できない」になる。
+  ・相手の一覧（A/B どうしと、config の設定）とモデルハッシュ、評価したモデル、学習側デッキ、評価シード、組数、計算装置
   ・配牌キー（配牌シード・相手・ペア番号・先後）の欠落・重複・片側だけの存在、異常終了、集計値との不一致
 self は相手が評価対象自身で条件が揃わないので、全体に入れず別枠に出す。
 
 統計:
   ・勝率 = 勝ち / 局数（引分は勝ちに数えない）。得点率 = (勝ち + 引分の半分) / 局数。
-  ・標準誤差は同じ配牌の差の分散から求める。p 値は両側。勝率の不一致が 25 局未満なら正規近似でなく McNemar の正確検定で判定する。
-  ・同じ配牌シードを全相手・両先後で使うので、局どうしは独立でない。全体には配牌シード単位の標準誤差も出し、
-    両方で有意なときだけ「有意」とする。相手別・先後別は、表ごとに Holm 法で多重比較を補正した p で判定する。
+  ・p 値は両側。局単位は同じ配牌の差の分散による z 検定（不一致が 25 局未満なら McNemar の正確検定）。
+  ・同じ配牌シードを全相手・両先後で使うので、局どうしは独立でない。配牌シード単位でも、クラスタ標準誤差の z 検定をする。
+    差が動いたシードが 25 個未満か、標準誤差が 0 のときは、シードごとの差の符号を入れ替える正確検定もする。
+  ・判定用の p は、全体・各表とも、これらのうち最大の値。配牌シードが 1 個なら検定できないので判定不能とする。
+    相手別・先後別などは、表ごとに Holm 法で多重比較を補正した p で判定する。
 """
 from __future__ import annotations
 
@@ -47,27 +50,83 @@ def eval_file(path: Path) -> Path:
     return found[0]
 
 
-def read_guard(run: Path | None, config: dict, games: dict) -> tuple[str, list[str]]:
-    """記録に残るガードの scope と、その出所。"""
-    seen: dict[str, set[str]] = defaultdict(set)
-    recorded = [((g.get('result') or {}).get('self_negate_guard') or g.get('self_negate_guard')) for gs in games.values() for g in gs]
-    for x in recorded:
-        if x:
-            seen[str(x.get('scope') if isinstance(x, dict) else x)].add('対局結果')
-    if any(recorded) and not all(recorded):
-        seen[NO_GUARD].add('対局結果の一部')
+def scope_of(x) -> str:
+    return f"scope={x.get('scope') if isinstance(x, dict) else x}"
+
+
+def scan_guard_log(path: Path, label: str) -> tuple[bool, set[str]]:
+    """(この評価の対局を担当した記録があるか, そのときのガード)。担当の記録がなければ、ログ全体に出るガードを返す。
+
+    ガードの行はプロセスの起動時に出る。追記されたログで前のプロセスの記録を引き継がないよう、起動の記録ごとに切り替える。"""
+    pending = current = None
+    used: set[str] = set()
+    every: set[str] = set()
+    with path.open(errors='replace') as f:
+        for line in f:
+            if m := GUARD_LINE.match(line):
+                pending = current = f'scope={m[1]}'
+                every.add(current)
+                continue
+            d = event_of(line)
+            if d.get('event') in ('eval-worker-ready', 'start'):
+                current, pending = pending, None
+            elif is_battle_task(d, label) or (d.get('event') == 'eval' and d.get('label') == label):
+                used.add(current or NO_GUARD)
+    return bool(used), used or every or {NO_GUARD}
+
+
+def event_of(line: str) -> dict:
+    if '"event"' not in line:
+        return {}
+    try:
+        d = json.loads(line.removeprefix('LOG '))
+    except ValueError:
+        return {}
+    return d if isinstance(d, dict) else {}
+
+
+def is_battle_task(d: dict, label: str) -> bool:
+    return d.get('event') == 'eval-task' and d.get('label') == label and d.get('kind') != 'opening'
+
+
+def worker_guards(run: Path | None, config: dict, label: str) -> dict[str, set[str]]:
+    """この評価の対局を担当したプロセスごとのガード。非同期評価なら eval-queue のワーカー、そうでなければ学習本体。"""
+    if run is None:
+        return {}
+    queue = run / 'eval-queue'
+    names = {p.stem for pat in ('worker*.out', 'worker*.jsonl') for p in queue.glob(pat)}
+    names |= {f'worker{i}' for i in range(int((config.get('async_eval') or {}).get('workers') or 0))}
+    if not names:
+        log = run / 'stdout.log'
+        return {'stdout.log': scan_guard_log(log, label)[1] if log.is_file() else {UNKNOWN_GUARD}}
+    joined, guards, logged = set(), {}, False
+    for n in sorted(names):
+        out, rows = queue / f'{n}.out', queue / f'{n}.jsonl'
+        seen, guards[n] = scan_guard_log(out, label) if out.is_file() else (False, {UNKNOWN_GUARD})
+        if not seen and rows.is_file():
+            with rows.open(errors='replace') as f:
+                seen = any(is_battle_task(event_of(line), label) for line in f)
+            if seen:  # 担当したのに .out に残っていない（再起動で上書きされたなど）
+                guards[n] = {UNKNOWN_GUARD}
+        if seen or not (out.is_file() or rows.is_file()):  # 記録が丸ごとないワーカーは、不参加と決められない
+            joined.add(n)
+            logged |= seen
+    # 担当の記録がまったくなければ、全ワーカーが参加したとみなす
+    return {n: guards[n] for n in sorted(joined if logged else names)}
+
+
+def read_guard(run: Path | None, config: dict, games: dict, label: str) -> dict:
+    """記録に残るガード。values = 見つかった設定（2 種類以上なら混在）、by = 出所ごとの設定。"""
+    by = worker_guards(run, config, label)
+    recorded = [(g.get('result') or {}).get('self_negate_guard') or g.get('self_negate_guard') for gs in games.values() for g in gs]
+    if any(recorded):
+        if all(recorded):  # 全局に記録があれば、起動記録がないワーカーがあっても確定できる
+            by = {n: v - {NO_GUARD, UNKNOWN_GUARD} for n, v in by.items()}
+        by['対局結果'] = {scope_of(x) if x else NO_GUARD for x in recorded}
     if config.get('self_negate_guard'):
-        x = config['self_negate_guard']
-        seen[str(x.get('scope') if isinstance(x, dict) else x)].add('config')
-    logs = [p for p in [run / 'stdout.log', *sorted((run / 'eval-queue').glob('worker*.out'))] if p.is_file()] if run else []
-    for p in logs:
-        with p.open(errors='replace') as f:
-            for line in f:
-                if m := GUARD_LINE.match(line):
-                    seen[m[1]].add(p.name)
-    if not seen:
-        return (NO_GUARD if logs else UNKNOWN_GUARD), []
-    return ' / '.join(f'scope={k}' if k != NO_GUARD else k for k in sorted(seen)), sorted(set().union(*seen.values()))
+        by['config'] = {scope_of(config['self_negate_guard'])}
+    by = {n: sorted(v) for n, v in by.items() if v}
+    return dict(values=sorted({x for v in by.values() for x in v}) or [UNKNOWN_GUARD], by=by)
 
 
 def evaluated_model(run: Path | None, config: dict, label: str) -> str | None:
@@ -99,9 +158,13 @@ def load_source(path: Path) -> dict:
         config = None
     c = config or {}
     label = data.get('label') or file.stem
-    guard, where = read_guard(run, c, data['games'])
-    return dict(name=run.name if run else file.name, file=str(file), label=label, has_config=config is not None, guard=guard,
-                guard_sources=where, model=evaluated_model(run, c, label), role=(c.get('start') or {}).get('role'),
+    guard = read_guard(run, c, data['games'], label)
+    configured = set(c.get('opponents') or {})
+    if c.get('self_opponent', 'self' in (c.get('schedule') or [])):
+        configured.add('self')
+    return dict(name=run.name if run else file.name, file=str(file), label=label, has_config=config is not None,
+                guard=' / '.join(guard['values']), guard_values=guard['values'], guard_by=guard['by'], configured=configured,
+                model=evaluated_model(run, c, label), role=(c.get('start') or {}).get('role'),
                 conditions={'評価シード': c.get('seed'), '学習側デッキ': (c.get('start') or {}).get('deck'),
                             '組数': (c.get('rl') or {}).get('eval_pairs'),
                             '計算装置': (c.get('async_eval') or {}).get('platform')},
@@ -166,17 +229,30 @@ def load_side(name: str, paths: list[Path], warnings: list[str]) -> dict:
 
 
 # ------------------------------------------------------------------ 条件の検査
+def guard_detail(s: dict) -> str:
+    return '、'.join(f"{n}: {' / '.join(v)}" for n, v in s['guard_by'].items()) or UNKNOWN_GUARD
+
+
 def check_conditions(a: dict, b: dict, warnings: list[str], notes: list[str]) -> None:
     sides = (('A', a), ('B', b))
 
     def values(side, f):
         return sorted({f(s) for s in side['sources']}, key=str)
 
-    guards = {n: values(s, lambda x: x['guard']) for n, s in sides}
-    if guards['A'] != guards['B'] or any(len(v) > 1 or ' / ' in v[0] for v in guards.values()):
+    guards = {n: sorted({v for s in x['sources'] for v in s['guard_values']}) for n, x in sides}
+    if guards['A'] != guards['B']:
         warnings.append(f"自陣無効化ガードの設定が揃っていない: A={', '.join(guards['A'])}、B={', '.join(guards['B'])}")
-    elif guards['A'][0] in (NO_GUARD, UNKNOWN_GUARD):
-        notes.append(f"自陣無効化ガードは両側とも「{guards['A'][0]}」。無効だったとみられるが、記録では確定できない")
+    for n, x in sides:
+        for s in x['sources']:
+            if len(s['guard_values']) > 1:
+                warnings.append(f"{n} {s['name']}: 自陣無効化ガードの設定が 1 つの評価の中で混在している: {guard_detail(s)}")
+        if len({tuple(s['guard_values']) for s in x['sources']}) > 1:
+            warnings.append(f"{n}: 自陣無効化ガードの設定が評価ごとに違う: "
+                            + '、'.join(f"{s['name']}={s['guard']}" for s in x['sources']))
+        unsure = [s for s in x['sources'] if {NO_GUARD, UNKNOWN_GUARD} & set(s['guard_values'])]
+        if unsure:
+            warnings.append(f"{n}: 自陣無効化ガードの有無を記録で確認できない評価が {len(unsure)} 件ある: "
+                            + '、'.join(f"{s['name']}（{guard_detail(s)}）" for s in unsure))
 
     models = {n: values(s, lambda x: x['model']) for n, s in sides}
     for n, v in models.items():
@@ -201,6 +277,9 @@ def check_conditions(a: dict, b: dict, warnings: list[str], notes: list[str]) ->
         for s in x['sources']:
             if set(s['games']) != listed[n]:
                 warnings.append(f"{n} {s['name']}: 同じ側の他の評価にある相手がない: {sorted(listed[n] - set(s['games']))}")
+            absent = s['configured'] - set(s['games'])
+            if absent:
+                warnings.append(f"{n} {s['name']}: 設定にある相手の結果がない: {sorted(absent)}")
     for opp in sorted((listed['A'] | listed['B']) - {'self'}):
         got = {n: {s['opponents'].get(opp) for s in x['sources'] if s['has_config'] and opp in s['games']} for n, x in sides}
         every = got['A'] | got['B']
@@ -255,6 +334,24 @@ def clustered(diffs: list[float], clusters: list) -> dict | None:
     return dict(clusters=len(g), se_pt=100 * se, z=z, p=two_sided(z) if z is not None else 1.0 if abs(d) < 1e-12 else None)
 
 
+def sign_flip_exact(diffs: list[float], clusters: list) -> tuple[int, float]:
+    """(差が動いた配牌シードの数, 両側の正確な p)。シードごとの差の合計の符号を、独立に入れ替えて数える。
+    1 シード 1 局なら McNemar の正確検定と同じ。"""
+    g: Counter = Counter()
+    for x, c in zip(diffs, clusters):
+        g[c] += round(x)
+    sizes = [abs(v) for v in g.values() if v]
+    ways = {0: 1}
+    for v in sizes:
+        step: Counter = Counter()
+        for total, k in ways.items():
+            step[total + v] += k
+            step[total - v] += k
+        ways = step
+    seen = abs(sum(g.values()))
+    return len(sizes), sum(k for total, k in ways.items() if abs(total) >= seen) / 2 ** len(sizes)
+
+
 def compare(games: dict[Key, tuple[str, str]]) -> dict | None:
     """同じ配牌の対の比較。勝率と得点率を分けて出す。"""
     if not games:
@@ -267,8 +364,19 @@ def compare(games: dict[Key, tuple[str, str]]) -> dict | None:
     ds = [POINTS[y] - POINTS[x] for x, y in pairs]
     win = dict(a=sum(x for x, _ in wins) / n, b=sum(y for _, y in wins) / n, **paired(dw),
                exact_p=mcnemar_exact(up, down), by_deal_seed=clustered(dw, seeds))
-    win['test'] = 'exact' if up + down < SMALL or win['p'] is None else 'z'
-    win['decision_p'] = win['exact_p'] if win['test'] == 'exact' else win['p']
+    c = win['by_deal_seed']
+    ps = [win['exact_p'] if up + down < SMALL or win['p'] is None else win['p']]
+    win['test'] = 'exact' if up + down < SMALL else 'z'
+    if c:
+        moved, exact = sign_flip_exact(dw, seeds)
+        c.update(moved=moved, exact_p=exact)
+        if moved < SMALL or c['p'] is None:
+            win['test'] = 'exact'
+            ps.append(exact)
+        if c['p'] is not None:
+            ps.append(c['p'])
+    # 配牌シードが 1 個以下なら、シード内の相関を分けられず検定できない
+    win['decision_p'] = max(ps) if c else None
     return dict(n=n, a=dict(Counter(x for x, _ in pairs)), b=dict(Counter(y for _, y in pairs)),
                 a_win_b_loss=pairs.count(('win', 'loss')), a_loss_b_win=pairs.count(('loss', 'win')),
                 discordant_with_draw=sum(x != y and 'draw' in (x, y) for x, y in pairs),
@@ -277,7 +385,9 @@ def compare(games: dict[Key, tuple[str, str]]) -> dict | None:
                                 by_deal_seed=clustered(ds, seeds)))
 
 
-def verdict(p: float, diff: float, alpha: float) -> str:
+def verdict(p: float | None, diff: float, alpha: float) -> str:
+    if p is None:
+        return '判定不能（配牌シード不足）'
     if p >= alpha or diff == 0:
         return '判定不能（有意差なし）'
     return 'B が有意に高い' if diff > 0 else 'A が有意に高い'
@@ -286,19 +396,22 @@ def verdict(p: float, diff: float, alpha: float) -> str:
 def judge_one(r: dict | None, alpha: float) -> dict | None:
     if r:
         w = r['win_rate']
-        c = w['by_deal_seed']
-        w['verdict'] = verdict(max(w['decision_p'], c['p'] if c and c['p'] is not None else 0.0), w['diff_pt'], alpha)
+        w['verdict'] = verdict(w['decision_p'], w['diff_pt'], alpha)
     return r
 
 
 def judge_family(rows: dict[str, dict], alpha: float) -> dict[str, dict]:
-    """Holm 法で補正した p で判定する。"""
-    order = sorted(rows, key=lambda k: rows[k]['win_rate']['decision_p'])
+    """Holm 法で補正した p で判定する。検定できない行も比較の数には入れる。"""
+    def p_of(k):
+        p = rows[k]['win_rate']['decision_p']
+        return 1.0 if p is None else p
+    order = sorted(rows, key=p_of)
     top = 0.0
     for i, k in enumerate(order):
         w = rows[k]['win_rate']
-        top = max(top, min(1.0, (len(order) - i) * w['decision_p']))
-        w['holm_p'], w['verdict'] = top, verdict(top, w['diff_pt'], alpha)
+        top = max(top, min(1.0, (len(order) - i) * p_of(k)))
+        w['holm_p'] = None if w['decision_p'] is None else top
+        w['verdict'] = verdict(w['holm_p'], w['diff_pt'], alpha)
     return rows
 
 
@@ -332,11 +445,13 @@ def fmt(x, spec):
 
 
 def stat_table(rows: dict[str, dict]) -> str:
-    out = [['', '局', 'A 勝率', 'B 勝率', '差 pt', 'SE', 'z', 'p', '補正 p', 'A勝B負', 'A負B勝', 'A 得点率', 'B 得点率', '得点差 pt', '判定（勝率）']]
+    out = [['', '局', 'A 勝率', 'B 勝率', '差 pt', 'SE', '配牌数', 'シード SE', 'シード z', '判定 p', '補正 p', 'A勝B負', 'A負B勝', 'A 得点率', 'B 得点率', '得点差 pt', '判定（勝率）']]
     for name, r in rows.items():
         w, s = r['win_rate'], r['score_rate']
+        c = w['by_deal_seed'] or {}
         out.append([name, str(r['n']), f"{100 * w['a']:.2f}%", f"{100 * w['b']:.2f}%", f"{w['diff_pt']:+.2f}", f"{w['se_pt']:.2f}",
-                    fmt(w['z'], '+.2f'), fmt(w['decision_p'], '.4f') + ('*' if w['test'] == 'exact' else ''), fmt(w.get('holm_p'), '.4f'),
+                    str(c.get('clusters', 1)), fmt(c.get('se_pt'), '.2f'), fmt(c.get('z'), '+.2f'),
+                    fmt(w['decision_p'], '.4f') + ('*' if w['test'] == 'exact' and c else ''), fmt(w.get('holm_p'), '.4f'),
                     str(r['a_win_b_loss']), str(r['a_loss_b_win']), f"{100 * s['a']:.2f}%", f"{100 * s['b']:.2f}%",
                     f"{s['diff_pt']:+.2f}", w['verdict']])
     return table(out)
@@ -346,7 +461,7 @@ def render(rep: dict) -> str:
     out = ['=== 評価対象（差は B − A）===']
     for n in 'AB':
         for s in rep[n.lower()]['sources']:
-            guard = s['guard'] + (f"（{', '.join(s['guard_sources'])}）" if s['guard_sources'] else '')
+            guard = s['guard'] + (f"（{', '.join(s['guard_by'])}）" if s['guard_by'] else '')
             out.append(f"  {n}: {s['name']} [{s['label']}] モデル {(s['model'] or '不明')[:12]} 局 {s['games']} ガード: {guard}")
     out += ['', f"=== 条件とデータの検査: 警告 {len(rep['warnings'])} 件 ==="]
     out += [f'  [警告] {w}' for w in rep['warnings']] or ['  条件差・データ異常は見つからなかった']
@@ -362,16 +477,17 @@ def render(rep: dict) -> str:
         x, g = o[k], o[k]['by_deal_seed']
         out.append(f"  {name}: A {100 * x['a']:.2f}% → B {100 * x['b']:.2f}%  差 {x['diff_pt']:+.2f}pt  SE {x['se_pt']:.2f}"
                    f"  z {fmt(x['z'], '+.2f')}  p {fmt(x['p'], '.4f')}"
-                   + (f"  ［配牌シード単位 {g['clusters']} 個: SE {g['se_pt']:.2f}  p {fmt(g['p'], '.4f')}］" if g else ''))
+                   + (f"  ［配牌シード単位 {g['clusters']} 個: SE {g['se_pt']:.2f}  p {fmt(g['p'], '.4f')}］" if g else '  ［配牌シードが 1 個だけで、シード単位の検定はできない］'))
     draws = [o[s].get('draw', 0) for s in 'ab']
     out += [f"  局 {o['n']}  A勝B負 {o['a_win_b_loss']} / A負B勝 {o['a_loss_b_win']}  引分 A {draws[0]}・B {draws[1]}"
             f"  McNemar 正確検定 p {o['win_rate']['exact_p']:.4f}",
-            f"  判定（勝率、有意水準 {rep['alpha']}）: {o['win_rate']['verdict']}"]
+            f"  判定（勝率、有意水準 {rep['alpha']}）: {o['win_rate']['verdict']}"
+            f"  判定 p {fmt(o['win_rate']['decision_p'], '.4f')}"]
     for title, k in (('相手別', 'by_opponent'), ('先後別', 'by_seat'), ('相手×先後', 'by_opponent_seat')):
         out += ['', f'=== {title} ===', stat_table(c[k])]
     if c['self_play']:
         out += ['', '=== 参考: self（相手が各モデル自身。全体に含まない）===', stat_table({'self': c['self_play']})]
-    out += ['', '  * は不一致 25 局未満のため McNemar の正確検定。補正 p は表ごとの Holm 法で、判定はこの値による。',
+    out += ['', '  判定 p は局単位と配牌シード単位の p の大きいほう。* は数が少ないため正確検定を含む。補正 p は表ごとの Holm 法で、各表の判定はこの値による。',
             '  「判定不能」は、差がないことを示すものではない。']
     return '\n'.join(out)
 
@@ -386,7 +502,7 @@ def build(a_paths: list[Path], b_paths: list[Path], alpha: float = 0.05, strict:
         notes.append('self 戦が含まれる。全体・相手別・先後別から除き、別枠に出す')
 
     def describe(side):
-        keep = ('name', 'file', 'label', 'role', 'model', 'guard', 'guard_sources', 'conditions')
+        keep = ('name', 'file', 'label', 'role', 'model', 'guard', 'guard_by', 'conditions')
         return dict(sources=[dict({k: s[k] for k in keep}, games=sum(map(len, s['games'].values()))) for s in side['sources']],
                     excluded_keys=len(side['bad'] & side['keys']))
     return dict(a=describe(a), b=describe(b), alpha=alpha, strict=strict, warnings=warnings, notes=notes, matched_games=len(games),

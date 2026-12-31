@@ -13,6 +13,8 @@ RUN は log.jsonl・config.json・segments/*/minibatches.jsonl がある学習�
   ・確保マスはログに記録がない。手本の索引（train-index.json）とバケット設定から、学習コードと同じ規則で再計算する。
     系列長の合計が記録（reh_context_steps）と合わないバッチは「不明」に分け、充填率に入れない。
   ・復習損失はバッチ内の有効ラベル全体の平均なので、手本の重みは「その有効ラベル数 / バッチの有効ラベル数」。
+  ・checkpoint の時間は記録値（seconds）を使う。ないときだけ直前イベントとの差で代え、推定値と明示する。
+  ・索引の欠けなどで有効ラベルをカテゴリに割り当てられないバッチは、重み・ミスの集計から除く。除いた数とカバー率を出す。
   ・ミスはバッチ単位でしか記録されない。カテゴリ別には、確実な下限・上限と、最小二乗による推定（±標準誤差）を出す。
 """
 from __future__ import annotations
@@ -20,10 +22,11 @@ from __future__ import annotations
 import argparse
 from collections import Counter, defaultdict
 from datetime import datetime
+from itertools import islice
 import json
 from pathlib import Path
 import sys
-from typing import Iterator
+from typing import Iterable, Iterator
 import unicodedata
 
 UPDATE_KEYS = ('update_step', 'update_fetch')
@@ -59,7 +62,7 @@ def ratio(a, b):
 
 # ------------------------------------------------------------------ log.jsonl
 def analyze_log(path: Path, notes: list[str]) -> dict:
-    segments: dict[int, dict] = {}
+    segments: dict[int, int] = {}
     checkpoints, starts, ended, last_time, prev_time, end = [], 0, False, None, None, None
     data, config, repeated = {}, {}, []
     totals: Counter = Counter()
@@ -84,14 +87,16 @@ def analyze_log(path: Path, notes: list[str]) -> dict:
             ended, end, total = True, d, d.get('total', total)
         elif event == 'checkpoint':
             gap = (now - prev_time).total_seconds() if now and prev_time else None
-            checkpoints.append(dict(id=d.get('id'), ok=d.get('ok'), gap_seconds=gap, recorded_seconds=d.get('seconds')))
+            took = d.get('seconds')
+            checkpoints.append(dict(id=d.get('id'), ok=d.get('ok'), seconds=gap if took is None else took, estimated=took is None,
+                                    gap_seconds=gap, recorded_seconds=took))
             if gap is not None and d.get('seconds') is not None and abs(gap - d['seconds']) > 5:
-                notes.append(f"checkpoint {d.get('id')}: 直前イベントとの差 {gap:.0f} 秒と記録値 {d['seconds']:.0f} 秒が合わない")
+                notes.append(f"checkpoint {d.get('id')}: 直前イベントとの差 {gap:.0f} 秒と記録値 {d['seconds']:.0f} 秒が合わない（記録値を使う）")
         elif event == 'segment':
             n, u, s = d.get('segment'), d.get('updates') or 0, d.get('seconds') or 0.0
             if n in segments:
                 repeated.append(n)
-            segments[n] = dict(updates=u)
+            segments[n] = segments.get(n, 0) + u  # 番号を振り直した再開では、同じフォルダに追記される
             if d.get('error'):
                 notes.append(f"区間 {n}: エラー {d['error']}")
             rows, updates, seconds, total = rows + 1, updates + u, seconds + s, d.get('total', total)
@@ -119,13 +124,15 @@ def analyze_log(path: Path, notes: list[str]) -> dict:
         if now:
             prev_time = last_time = now
     if repeated:
-        notes.append(f'同じ番号の区間が複数回記録されている: {repeated}')
+        notes.append(f'同じ番号の区間が複数回記録されている: {repeated}（更新回数は合算して照合する）')
     su = steady['updates']
     known = sum(totals[k] for k in totals if k not in WORKER_KEYS)
     return dict(
         complete=ended, starts=starts, last_event=last_time.isoformat() if last_time else None, end=end,
         segments=rows, total_steps=total, updates=updates, segment_seconds=seconds,
         checkpoints=dict(count=len(checkpoints), rows=checkpoints,
+                         seconds=sum(c['seconds'] or 0 for c in checkpoints),
+                         estimated=sum(c['estimated'] for c in checkpoints), unknown=sum(c['seconds'] is None for c in checkpoints),
                          gap_seconds=sum(c['gap_seconds'] or 0 for c in checkpoints),
                          recorded_seconds=sum(c['recorded_seconds'] or 0 for c in checkpoints)),
         wall_breakdown=dict({k: totals[k] for k in WALL_KEYS if k in totals},
@@ -136,7 +143,7 @@ def analyze_log(path: Path, notes: list[str]) -> dict:
                     seconds_per_update=ratio(sum(steady_time[k] for k in UPDATE_KEYS), su),
                     segment_seconds_per_segment=ratio(steady['segment_seconds'], steady['segments']),
                     per_update={k: v / su for k, v in steady_time.items()} if su else {}),
-        data=data, config=config, segment_updates={k: v['updates'] for k, v in segments.items()})
+        data=data, config=config, segment_updates=segments)
 
 
 # ------------------------------------------------------------------ 手本の索引
@@ -233,32 +240,58 @@ def solve(a: list[list[float]]) -> list[list[float]] | None:
     return [row[n:] for row in m]
 
 
-def regress_misses(rows: list[tuple[dict[str, int], int]]) -> dict[str, tuple[float, float]]:
-    """ミス数 = Σ カテゴリのミス率 × 有効ラベル数、の最小二乗解と不均一分散に頑健な標準誤差。"""
-    names = sorted({k for x, _ in rows for k in x})
-    at = {k: i for i, k in enumerate(names)}
-    n = len(names)
-    xx, xy = [[0.0] * n for _ in names], [0.0] * n
-    for x, y in rows:
+class MissRegression:
+    """ミス数 = Σ カテゴリのミス率 × 有効ラベル数、の最小二乗解と不均一分散に頑健な標準誤差。
+    バッチは保持しない。add で正規方程式を足し込み、残差が要る標準誤差だけ solve で同じ行をもう一度読む。"""
+    def __init__(self):
+        self.n, self.xx, self.xy = 0, defaultdict(Counter), Counter()
+
+    def add(self, x: dict[str, int], y: int):
+        self.n += 1
         for a, va in x.items():
-            xy[at[a]] += va * y
+            self.xy[a] += va * y
             for b, vb in x.items():
-                xx[at[a]][at[b]] += va * vb
-    inv = solve(xx) if len(rows) > n else None
-    if not inv:
-        return {}
-    beta = [sum(p * q for p, q in zip(row, xy)) for row in inv]
-    meat = [[0.0] * n for _ in names]
-    for x, y in rows:
-        e2 = (y - sum(v * beta[at[k]] for k, v in x.items())) ** 2
-        for a, va in x.items():
-            for b, vb in x.items():
-                meat[at[a]][at[b]] += va * vb * e2
-    out = {}
-    for k, i in at.items():
-        var = sum(inv[i][a] * meat[a][b] * inv[b][i] for a in range(n) for b in range(n))
-        out[k] = (beta[i], max(var, 0.0) ** 0.5)
-    return out
+                self.xx[a][b] += va * vb
+
+    def solve(self, again: Iterable[tuple[dict[str, int], int]]) -> dict[str, tuple[float, float]]:
+        names = sorted(self.xx)
+        n = len(names)
+        inv = solve([[float(self.xx[a][b]) for b in names] for a in names]) if self.n > n else None
+        if not inv:
+            return {}
+        beta = {k: sum(p * self.xy[b] for p, b in zip(inv[i], names)) for i, k in enumerate(names)}
+        meat: dict[str, Counter] = defaultdict(Counter)
+        for x, y in again:
+            e2 = (y - sum(v * beta[k] for k, v in x.items())) ** 2
+            for a, va in x.items():
+                for b, vb in x.items():
+                    meat[a][b] += va * vb * e2
+        out = {}
+        for i, k in enumerate(names):
+            var = sum(inv[i][p] * meat[a][b] * inv[q][i] for p, a in enumerate(names) for q, b in enumerate(names))
+            out[k] = (beta[k], max(var, 0.0) ** 0.5)
+        return out
+
+
+def assign_labels(m: dict, cases: dict) -> tuple[dict[str, int] | None, int | None]:
+    """(カテゴリごとの有効ラベル数, ミス数)。割り当てられないバッチと、正解率の記録がないバッチは None。"""
+    labels, acc = int(m.get('reh_steps') or 0), m.get('reh_acc')
+    infos = [cases.get(x.split('#')[0]) for x in m.get('rehearsal') or []]
+    here: Counter = Counter()
+    for i in infos:
+        if i and i['labels'] is not None:
+            here[i['category']] += i['labels']
+    known = all(i and i['labels'] is not None for i in infos) and sum(here.values()) == labels
+    return here if known else None, None if acc is None else round((1 - acc) * labels)
+
+
+def fit_rows(files: list[tuple[Path, int]], cases: dict) -> Iterator[tuple[dict[str, int], int]]:
+    """回帰に使うバッチを読み直す。稼働中に増えた行は、1 回目に読んだ行数で切る。"""
+    for path, count in files:
+        for m in islice(read_jsonl(path, []), count):
+            here, misses = assign_labels(m, cases) if m.get('rehearsal') else (None, None)
+            if here is not None and misses is not None:
+                yield {c: k for c, k in here.items() if k}, misses
 
 
 def analyze_minibatches(run: Path, config: dict, log: dict, root: Path | None, notes: list[str]) -> dict:
@@ -271,7 +304,7 @@ def analyze_minibatches(run: Path, config: dict, log: dict, root: Path | None, n
     stat: dict[str, Counter] = defaultdict(Counter)
     share: Counter = Counter()
     drawn: dict[str, set] = defaultdict(set)
-    fit: list[tuple[dict[str, int], int]] = []
+    fit, files = MissRegression(), []
     tally: Counter = Counter()
     missing, short, open_rows = [], [], {}
     done = log['segment_updates']
@@ -296,7 +329,7 @@ def analyze_minibatches(run: Path, config: dict, log: dict, root: Path | None, n
                 tally['no_rehearsal'] += 1
                 continue
             tally['rehearsals'] += 1
-            labels, acc = int(m.get('reh_steps') or 0), m.get('reh_acc')
+            labels = int(m.get('reh_steps') or 0)
             infos = [cases.get(x.split('#')[0]) for x in names]
             lengths = [i and i['length'] for i in infos]
             real = m.get('reh_context_steps') or 0
@@ -304,21 +337,23 @@ def analyze_minibatches(run: Path, config: dict, log: dict, root: Path | None, n
             if not known and all(x is not None for x in lengths):
                 tally['length_mismatch'] += 1
             reh.add(bucket(max(lengths), reh_buckets) if known and reh_buckets else None, len(names), real, labels)
-            here: Counter = Counter()
+            seen = set()
             for x, info in zip(names, infos):
                 case = x.split('#')[0]
                 cat = info['category'] if info else '索引なし:' + case.split('-')[0]
                 stat[cat]['draws'] += 1
                 stat[cat]['copy_draws'] += '#' in x
                 drawn[cat].add(case)
-                here[cat] += (info['labels'] or 0) if info else 0
-            for cat in here:
+                seen.add(cat)
+            here, misses = assign_labels(m, cases)
+            for cat in seen:
                 stat[cat]['batches'] += 1
-            misses = round((1 - acc) * labels) if acc is not None else None
+                stat[cat]['label_batches'] += here is not None
+                stat[cat]['miss_batches'] += here is not None and misses is not None
             if misses is not None:
                 tally['labels'] += labels
                 tally['misses'] += misses
-            if any(i is None or i['labels'] is None for i in infos) or sum(here.values()) != labels:
+            if here is None:
                 tally['label_unknown'] += 1
                 continue
             tally['label_known'] += 1
@@ -330,7 +365,9 @@ def analyze_minibatches(run: Path, config: dict, log: dict, root: Path | None, n
                     stat[cat]['miss_low'] += max(0, misses - (labels - k))
                     stat[cat]['miss_high'] += min(misses, k)
             if misses is not None:
-                fit.append(({c: k for c, k in here.items() if k}, misses))
+                tally['miss_known'] += 1
+                fit.add({c: k for c, k in here.items() if k}, misses)
+        files.append((path, count))
         if n not in done:
             open_rows[n] = count
         elif count != done[n]:
@@ -347,7 +384,13 @@ def analyze_minibatches(run: Path, config: dict, log: dict, root: Path | None, n
         notes.append(f"索引の系列長と記録が合わない復習バッチ {tally['length_mismatch']} 件（索引が学習時から変わった可能性）")
     if tally['label_unknown']:
         notes.append(f"有効ラベルをカテゴリに割り当てられない復習バッチ {tally['label_unknown']} 件（ラベル・重み・ミスから除外）")
-    rates = regress_misses(fit)
+    if tally['label_known'] > tally['miss_known']:
+        notes.append(f"正解率（reh_acc）の記録がない復習バッチ {tally['label_known'] - tally['miss_known']} 件（ミスから除外）")
+    rates = fit.solve(fit_rows(files, cases))
+    unread = sum(done[n] for n in missing) + sum(max(0, s['expected'] - s['rows']) for s in short)
+
+    def coverage(target, counted):
+        return dict(target_batches=target, counted_batches=counted, excluded_batches=target - counted, coverage=ratio(counted, target))
     draws = sum(s['draws'] for s in stat.values())
     pool = sum(c['sequences'] for c in cats.values()) if whole else None
     rows = []
@@ -359,6 +402,7 @@ def analyze_minibatches(run: Path, config: dict, log: dict, root: Path | None, n
             expected_draw_share=ratio(c['sequences'], pool) if c and pool else None,
             draws=s['draws'], draw_share=ratio(s['draws'], draws), original_draws=s['draws'] - s['copy_draws'],
             copy_draws=s['copy_draws'], distinct_cases_drawn=len(drawn[cat]), batches=s['batches'], labels=s['labels'],
+            label_coverage=coverage(s['batches'], s['label_batches']), miss_coverage=coverage(s['batches'], s['miss_batches']),
             label_share=ratio(s['labels'], sum(x['labels'] for x in stat.values())),
             batch_weight=ratio(share[cat], tally['label_known']),
             miss_rate_low=ratio(s['miss_low'], k), miss_rate_high=ratio(s['miss_high'], k),
@@ -366,6 +410,9 @@ def analyze_minibatches(run: Path, config: dict, log: dict, root: Path | None, n
     return dict(updates=tally['updates'], rehearsal_updates=tally['rehearsals'], no_rehearsal_updates=tally['no_rehearsal'],
                 missing_segments=missing, short_segments=short, unlogged_segments=open_rows,
                 rehearsal=reh.result(), ppo=ppo.result(), categories=rows,
+                label_coverage=coverage(tally['rehearsals'], tally['label_known']),
+                miss_coverage=coverage(tally['rehearsals'], tally['miss_known']), unread_updates=unread,
+                categories_complete=tally['miss_known'] == tally['rehearsals'] and not unread,
                 labels=tally['labels'], misses=tally['misses'], miss_rate=ratio(tally['misses'], tally['labels']))
 
 
@@ -403,6 +450,16 @@ def pct(x, digits=1):
     return '-' if x is None else f'{100 * x:.{digits}f}%'
 
 
+def checkpoint_basis(ck: dict) -> str:
+    """記録値でないものが混ざるときの断り書き。"""
+    guessed = ck['estimated'] - ck['unknown']
+    return (f"、うち {guessed} 回は直前イベントとの差による推定値" if guessed else '') + (f"、{ck['unknown']} 回は時間不明" if ck['unknown'] else '')
+
+
+def cover(c: dict) -> str:
+    return f"{num(c['counted_batches'])}/{num(c['target_batches'])}" + (f"（{pct(c['coverage'])}）" if c['excluded_batches'] else '')
+
+
 def render(r: dict) -> str:
     s, b, ck = r['steady'], r['minibatches'], r['checkpoints']
     state = '完了' if r['complete'] else f"未完了（end の記録なし。稼働中か途中終了。最終イベント {r['last_event']}）"
@@ -412,7 +469,7 @@ def render(r: dict) -> str:
            '', '[1] 時間', table([
                ['項目', '秒', '時間'],
                ['セグメント壁時計の合計', num(r['segment_seconds'], 1), num(r['segment_seconds'] / 3600, 2)],
-               [f"checkpoint 検証・保存（{ck['count']} 回、直前イベントとの差）", num(ck['gap_seconds'], 1), num(ck['gap_seconds'] / 3600, 2)]]),
+               [f"checkpoint 検証・保存（{ck['count']} 回{checkpoint_basis(ck)}）", num(ck['seconds'], 1), num(ck['seconds'] / 3600, 2)]]),
            f"定常更新時間: {num(s['seconds_per_update'], 3)} 秒/更新"
            f"（update_step + update_fetch、初回区間を除く {s['segments']} 区間・{num(s['updates'])} 更新）", '',
            '壁時計の内訳（seconds_total、初回区間を含む）']
@@ -435,13 +492,21 @@ def render(r: dict) -> str:
     out.append(table(rows))
     out += ['', f"[3] 手本カテゴリ別（復習 {num(b['rehearsal_updates'])} 更新、全体ミス率 {pct(b['miss_rate'], 3)}"
                 f" = {num(b['misses'])}/{num(b['labels'])}）"]
-    rows = [['カテゴリ', '固有', '×repeat', '抽選', '割合', 'うち複製', '出た固有', '有効ラベル', 'ラベル比', '実重み', 'ミス率 下限〜上限', '推定±SE']]
+    for name, c in (('重み', b['label_coverage']), ('ミス', b['miss_coverage'])):
+        out.append(f"  {name}の集計対象: 復習 {num(c['target_batches'])} バッチのうち {num(c['counted_batches'])}、"
+                   f"除外 {num(c['excluded_batches'])}、カバー率 {pct(c['coverage'], 2)}")
+    if not b['categories_complete']:
+        out.append('  ※ 完全集計ではない。有効ラベル・実重み・ミス率（下限〜上限、推定）は集計できたバッチだけの値で、全体の範囲ではない'
+                   + (f"。ほかに読めない更新が {num(b['unread_updates'])} 回ある" if b['unread_updates'] else ''))
+    rows = [['カテゴリ', '固有', '×repeat', '抽選', '割合', 'うち複製', '出た固有', '有効ラベル', 'ラベル比', '実重み', '重み集計', 'ミス集計', 'ミス率 下限〜上限', '推定±SE']]
     for c in b['categories']:
         est = '-' if c['miss_rate_estimate'] is None else f"{100 * c['miss_rate_estimate']:.1f}±{100 * c['miss_rate_stderr']:.1f}%"
         rows.append([c['category'], num(c['unique_cases']), num(c['repeat']), num(c['draws']), pct(c['draw_share']), num(c['copy_draws']),
                      num(c['distinct_cases_drawn']), num(c['labels']), pct(c['label_share'], 2), pct(c['batch_weight'], 2),
+                     cover(c['label_coverage']), cover(c['miss_coverage']),
                      f"{pct(c['miss_rate_low'])}〜{pct(c['miss_rate_high'])}", est])
     out += [table(rows), '  実重み = バッチ内の有効ラベルに占める割合の平均（損失はバッチ内ラベルの平均）。λ と勾配クリップは含まない。',
+            '  重み集計・ミス集計 = そのカテゴリが出たバッチのうち、集計できた数。',
             '  ミスはバッチ単位の記録しかない。下限〜上限は確実な範囲、推定は最小二乗（0〜100% を外れることもある）。']
     if r['notes']:
         out += ['', '注意', *(f'  ・{n}' for n in r['notes'])]
@@ -456,7 +521,7 @@ def render_comparison(reports: list[dict]) -> str:
         rows.append([r['run'], '完了' if r['complete'] else '未完了', r['segments'], num(r['updates']), num(x, 3),
                      '基準' if r is reports[0] else f'{100 * (x / base - 1):+.1f}%' if x and base else '-',
                      pct(b['rehearsal']['fill_rate']), pct(b['ppo']['fill_rate']), num(r['segment_seconds'] / 3600, 2),
-                     num(r['checkpoints']['gap_seconds'])])
+                     num(r['checkpoints']['seconds']) + ('（推定を含む）' if r['checkpoints']['estimated'] else '')])
     return '=== 比較 ===\n' + table(rows)
 
 

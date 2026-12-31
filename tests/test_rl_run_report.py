@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import sys
 import tempfile
+import tracemalloc
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
@@ -97,7 +98,26 @@ class TimeTest(RunCase):
 
     def test_checkpoint_gap(self):
         self.finished()
-        self.assertEqual(self.analyze()['checkpoints']['gap_seconds'], 40)
+        ck = self.analyze()['checkpoints']
+        self.assertEqual((ck['gap_seconds'], ck['seconds'], ck['estimated']), (40, 39.8, 0))
+        self.assertNotIn('推定値', R.render(self.analyze()))
+
+    def test_recorded_checkpoint_seconds_win_over_the_gap(self):
+        # 直前の imitation 行が欠けると、差（320 秒）には保存以外の時間が入る
+        self.log(self.start(), dict(time_jst=stamp(320), event='checkpoint', id='start', ok=True, seconds=20))
+        r = self.analyze()
+        self.assertEqual((r['checkpoints']['seconds'], r['checkpoints']['gap_seconds']), (20, 320))
+        self.assertRegex(R.render(r), r'checkpoint 検証・保存（1 回） +20\.0 ')
+        self.assertTrue(any('合わない' in n for n in r['notes']))
+
+    def test_missing_checkpoint_seconds_are_marked_as_estimates(self):
+        self.log(self.start(), dict(time_jst=stamp(30), event='checkpoint', id='start', ok=True),
+                 dict(time_jst=stamp(50), event='checkpoint', id='s1', ok=True, seconds=0))
+        r = self.analyze()
+        self.assertEqual((r['checkpoints']['seconds'], r['checkpoints']['estimated']), (30, 1))
+        self.assertEqual([c['estimated'] for c in r['checkpoints']['rows']], [True, False])
+        self.assertIn('1 回は直前イベントとの差による推定値', R.render(r))
+        self.assertIn('推定を含む', R.render_comparison([r, r]))
 
     def test_restart_excludes_each_first_segment(self):
         self.log(self.start(), self.seg(1, 100, 2, 100, 80, 0), self.seg(2, 150, 2, 50, 82, 0),
@@ -173,13 +193,65 @@ class CategoryTest(RunCase):
         self.assertEqual((cats['r7/split']['miss_rate_low'], cats['r7/split']['miss_rate_high']), (0, 0.5))
         self.assertAlmostEqual(cats['base:trap']['miss_rate_high'], 1 / 120)
 
+    def regress(self, rows):
+        fit = R.MissRegression()
+        for x, y in rows:
+            fit.add(x, y)
+        return fit.solve(iter(rows))
+
+    def test_regression_standard_error(self):
+        # 1 カテゴリなら、傾き = Σxy/Σx²、頑健な分散 = Σx²e²/(Σx²)²
+        rows = [({'a': 1}, 1), ({'a': 2}, 1), ({'a': 3}, 5)]
+        beta, xx = 18 / 14, 14
+        want = sum(x['a'] ** 2 * (y - beta * x['a']) ** 2 for x, y in rows) ** 0.5 / xx
+        got = self.regress(rows)['a']
+        self.assertAlmostEqual(got[0], beta)
+        self.assertAlmostEqual(got[1], want)
+
+    def test_batches_are_not_kept_in_memory(self):
+        def peak(n):
+            self.log(self.start(), self.seg(1, 100, n, 100, 80, 0))
+            self.segment(1, [SHORT, LONG] * (n // 2))
+            tracemalloc.start()
+            try:
+                self.assertEqual(self.analyze()['minibatches']['misses'], n // 2)
+                return tracemalloc.get_traced_memory()[1]
+            finally:
+                tracemalloc.stop()
+        peak(20)  # 初回だけの確保を除く
+        self.assertLess(peak(6000) - peak(200), 100_000)
+
+    def test_excluded_batches_are_reported(self):
+        self.finished()
+        self.assertTrue(self.analyze()['minibatches']['categories_complete'])
+        self.assertNotIn('完全集計ではない', R.render(self.analyze()))
+        # 索引にない手本 z1 と組んだ b1 のバッチだけにミスがある。残りのバッチだけなら base:none のミス率は 0%
+        self.segment(3, [SHORT, LONG, SHORT, batch(['b1', 'z1'], 150, 91, 1 - 5 / 91, [[0, 0, 10, 9]])])
+        r = self.analyze()
+        b, text = r['minibatches'], R.render(r)
+        want = dict(target_batches=8, counted_batches=7, excluded_batches=1, coverage=7 / 8)
+        self.assertEqual((b['label_coverage'], b['miss_coverage'], b['categories_complete']), (want, want, False))
+        none = next(c for c in b['categories'] if c['category'] == 'base:none')
+        self.assertEqual(none['miss_rate_high'], 0)
+        self.assertEqual(none['miss_coverage'], dict(target_batches=5, counted_batches=4, excluded_batches=1, coverage=0.8))
+        self.assertIn('完全集計ではない', text)
+        self.assertIn('復習 8 バッチのうち 7、除外 1、カバー率 87.50%', text)
+        self.assertIn('4/5（80.0%）', text)
+
+    def test_missing_accuracy_lowers_only_the_miss_coverage(self):
+        self.finished()
+        self.segment(3, [SHORT, LONG, SHORT, {k: v for k, v in LONG.items() if k != 'reh_acc'}])
+        b = self.analyze()['minibatches']
+        self.assertEqual((b['label_coverage']['excluded_batches'], b['miss_coverage']['excluded_batches']), (0, 1))
+        self.assertFalse(b['categories_complete'])
+
     def test_regression_recovers_rates(self):
         rows = [({'a': 100, 'b': n}, 10 + n) for n in (1, 2, 3)] + [({'a': 50}, 5)]
-        got = R.regress_misses(rows)
+        got = self.regress(rows)
         self.assertAlmostEqual(got['a'][0], 0.1)
         self.assertAlmostEqual(got['b'][0], 1.0)
         self.assertAlmostEqual(got['b'][1], 0.0, places=6)
-        self.assertEqual(R.regress_misses([({'a': 1, 'b': 1}, 1)] * 5), {})  # 分離できない
+        self.assertEqual(self.regress([({'a': 1, 'b': 1}, 1)] * 5), {})  # 分離できない
 
     def test_missing_index(self):
         self.finished()
@@ -212,6 +284,19 @@ class IncompleteTest(RunCase):
         self.assertEqual(b['unlogged_segments'], {4: 1})
         self.assertEqual(sum('書きかけ' in n for n in r['notes']), 2)
         self.assertIn('未完了', R.render(r))
+
+    def test_renumbered_segments_are_summed(self):
+        # 同じフォルダで再開して番号を振り直すと、minibatches.jsonl に 2 回分が追記される
+        self.log(self.start(), self.seg(1, 100, 1, 100, 80, 0), self.start(150), self.seg(1, 250, 1, 100, 70, 0))
+        self.segment(1, [SHORT, LONG])
+        r = self.analyze()
+        self.assertEqual((r['minibatches']['short_segments'], r['updates'], r['minibatches']['updates']), ([], 2, 2))
+        self.assertFalse(any('行数が合わない' in n for n in r['notes']))
+        self.assertTrue(any('複数回' in n for n in r['notes']))
+        self.segment(1, [SHORT])
+        b = self.analyze()['minibatches']
+        self.assertEqual(b['short_segments'], [dict(segment=1, rows=1, expected=2)])
+        self.assertEqual((b['unread_updates'], b['categories_complete']), (1, False))
 
     def test_only_started(self):
         self.log(self.start())
