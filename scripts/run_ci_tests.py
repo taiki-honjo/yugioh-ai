@@ -50,6 +50,11 @@ SUITE: dict[str, dict[str, str]] = {
         'Skip': JAX,
     },
     'test_run_ci_tests': {},
+    'test_self_negate_guard': {
+        'ConnectionTest': JAX,
+        'RealDataTest': '未追跡のカード DB と対局記録が必要',
+        'RetrogradeAndLangTest.test_retrograde_real_db_allowed': '未追跡のカード DB が必要',
+    },
     'test_verify': {
         **{name: DEMOS for name in ('TestBaseline', 'TestItem1', 'TestColumns', 'TestItem2', 'TestItem3', 'TestItem4',
                                     'TestPolicy')},
