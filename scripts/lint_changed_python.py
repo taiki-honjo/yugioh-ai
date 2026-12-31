@@ -17,6 +17,7 @@ import re
 import shutil
 import subprocess
 import sys
+from typing import Callable
 
 TARGET_DIRS = ('scripts/', 'tests/', 'duel_arena/')
 # Frozen copies kept for comparison only under known frozen paths.
@@ -56,7 +57,8 @@ def has_symlink(root: Path, rel: str) -> bool:
     return False
 
 
-def changed_files(root: Path, base: str | None, head: str, staged: bool) -> list[str]:
+def changed_files(root: Path, base: str | None, head: str, staged: bool,
+                  target: Callable[[str], bool] = is_target) -> list[str]:
     if base is not None:
         # Three dots: ignore commits that landed on the base branch after the PR forked.
         raw = git(root, *DIFF, f'{resolve_commit(root, base)}...{resolve_commit(root, head)}', '--')
@@ -66,7 +68,7 @@ def changed_files(root: Path, base: str | None, head: str, staged: bool) -> list
         raw = git(root, *DIFF, 'HEAD', '--')
         raw += git(root, 'ls-files', '--others', '--exclude-standard', '-z')
     # Symlinks (including parent directory symlinks) may point outside the repository.
-    return sorted(p for p in set(raw.split('\0')) if is_target(p) and not has_symlink(root, p))
+    return sorted(p for p in set(raw.split('\0')) if target(p) and not has_symlink(root, p))
 
 
 def run_ruff(root: Path, files: list[str]) -> int:
