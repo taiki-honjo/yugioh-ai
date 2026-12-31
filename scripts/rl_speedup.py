@@ -244,28 +244,40 @@ def make_verify_saved(V):
                 a_file = int(positioned.act(obs, info))
                 memory.base.raw = raw[t]
                 adapter_equal &= a_file == int(memory.act(obs, info))
-        finite, saved = {}, {}
+        def bitwise_equal(a, b):
+            a, b = np.asarray(a), np.asarray(b)
+            return a.dtype == b.dtype and a.shape == b.shape and np.ascontiguousarray(a).tobytes() == np.ascontiguousarray(b).tobytes()
+
+        finite, saved, saved_bs, has_bs = {}, {}, {}, {}
         for name in ['base.flax_model', 'chain-head.flax_model']:
             tree = ser.msgpack_restore((ck / name).read_bytes())
             saved[name] = tree['params']
+            has_bs[name] = 'batch_stats' in tree
+            saved_bs[name] = tree.get('batch_stats', {})
             finite[name] = bool(all(np.isfinite(np.asarray(x)).all() for x in jax.tree.leaves(tree)))
         mem = jax.device_get(H.params)
+        mem_bs = jax.device_get(H.bstats)
         weights_bitwise_equal = all(
             jax.tree.structure(saved[f]) == jax.tree.structure(mem[part])
-            and all(np.array_equal(np.asarray(a), np.asarray(b)) for a, b in zip(jax.tree.leaves(saved[f]), jax.tree.leaves(mem[part])))
+            and all(bitwise_equal(a, b) for a, b in zip(jax.tree.leaves(saved[f]), jax.tree.leaves(mem[part])))
             for f, part in (('base.flax_model', 'base'), ('chain-head.flax_model', 'head')))
+        bstats_bitwise_equal = (
+            jax.tree.structure(saved_bs['base.flax_model']) == jax.tree.structure(mem_bs)
+            and all(bitwise_equal(a, b) for a, b in zip(jax.tree.leaves(saved_bs['base.flax_model']), jax.tree.leaves(mem_bs)))
+            and not has_bs['chain-head.flax_model'])
         tolerance = float(C.cfg['training'].get('verify_logit_tolerance', 0.0))
         mem_finite = bool(all(np.isfinite(np.asarray(x)).all() for x in jax.tree.leaves(H.params)))
         opt_back = H.restore_opt(ck / 'opt_state.msgpack')
         la, lb = jax.tree.leaves(H.opt_state), jax.tree.leaves(opt_back)
-        opt_equal = len(la) == len(lb) and all(np.array_equal(np.asarray(a), np.asarray(b)) for a, b in zip(la, lb))
+        opt_equal = len(la) == len(lb) and all(bitwise_equal(a, b) for a, b in zip(la, lb))
         key_equal = V.read_json(ck / 'rng.json')['key'] == np.asarray(H.key).tolist()
         probe_a = copy.deepcopy(H.sampler)
         probe_b = H.restore_sampler(V.read_json(ck / 'sampler.json'))
         sampler_equal = [probe_a.next() for _ in range(12)] == [probe_b.next() for _ in range(12)]
-        ok = (weights_bitwise_equal and max_diff <= tolerance and argmax_equal and adapter_equal and all(finite.values()) and mem_finite
-              and opt_equal and key_equal and sampler_equal)
-        return dict(ok=ok, weights_bitwise_equal=weights_bitwise_equal, logit_tolerance=tolerance,
+        ok = (weights_bitwise_equal and bstats_bitwise_equal and max_diff <= tolerance and argmax_equal and adapter_equal
+              and all(finite.values()) and mem_finite and opt_equal and key_equal and sampler_equal)
+        return dict(ok=ok, weights_bitwise_equal=weights_bitwise_equal, bstats_bitwise_equal=bstats_bitwise_equal,
+                    logit_tolerance=tolerance,
                     max_abs_logit_diff_memory_vs_saved=max_diff, argmax_equal=argmax_equal, adapter_final_actions_equal=adapter_equal,
                     saved_weights_finite=finite, memory_weights_finite=mem_finite, optimizer_state_equal=opt_equal, prng_key_equal=key_equal,
                     sampler_next12_equal=sampler_equal, sequences_checked=len(items), base_sha256=want[0], head_sha256=want[1],
@@ -274,7 +286,50 @@ def make_verify_saved(V):
 
 
 # ------------------------------------------------------------------ 8. checkpoint verification, batched (2026-12-13)
-def make_verify_saved_batched(V, batch=32, arena_sequences=24):
+def pack_rows(lengths, capacity):
+    """Best-fit decreasing: lists of indices whose lengths add up to at most capacity (every index exactly once)."""
+    space = [[] for _ in range(capacity + 1)]  # space[r] = rows with r free steps
+    rows = []
+    for i in sorted(range(len(lengths)), key=lambda i: -lengths[i]):
+        n = lengths[i]
+        if not 0 < n <= capacity:
+            raise ValueError(f'sequence {i} has {n} steps (row capacity {capacity})')
+        free = next((r for r in range(n, capacity + 1) if space[r]), None)
+        if free is None:
+            rows.append([])
+            row, free = len(rows) - 1, capacity
+        else:
+            row = space[free].pop()
+        rows[row].append(i)
+        space[free - n].append(row)
+    return rows
+
+
+def _plain_batches(np, PD, items, batch, length):
+    """One sequence per row, padded to length: (PD.batch output, number of real rows)."""
+    for i in range(0, len(items), batch):
+        part = items[i:i + batch]
+        real_n = len(part)
+        part = part + [part[-1]] * (batch - real_n)  # fixed shape: one compile
+        yield PD.batch(part, length=length), real_n
+
+
+def _packed_batches(np, PD, items, batch, length):
+    """Several whole sequences per row; 'first' marks the first step of each one (the unroll zeroes the state there)."""
+    keys = PD.STEP_KEYS + ('labels', 'loss')
+    rows = pack_rows([len(s['labels']) for s in items], length)
+    for i in range(0, len(rows), batch):
+        part = rows[i:i + batch]
+        real_n = len(part)
+        part = part + [part[-1]] * (batch - real_n)
+        b = PD.batch([{k: np.concatenate([items[j][k] for j in row]) for k in keys} for row in part], length=length)
+        first = np.zeros((length, batch), bool)
+        for c, row in enumerate(part):
+            first[np.cumsum([0] + [len(items[j]['labels']) for j in row[:-1]]), c] = True
+        yield dict(b, first=first), real_n
+
+
+def make_verify_saved_batched(V, batch=32, arena_sequences=24, pack=0):
     """Opt-in speedup.batched_verify = {"batch": B, "arena_sequences": K} (docs/claude-training-efficiency-proposals-2026-12-13.md
     A-1; user: 「自分はよくわからないので確かめてみて」). verify 1 walks every rehearsal sequence one decision at a time twice
     (memory, then the saved pair through the arena Policy) plus the adapter replay: 738 Elfnotes sequences = 51,762
@@ -286,7 +341,15 @@ def make_verify_saved_batched(V, batch=32, arena_sequences=24):
         pair through the arena Policy with and without the position adapter vs the in-memory params);
       - weights bitwise, saved / in-memory weights finite, optimizer state, PRNG key, sampler: verify 1, unchanged.
     The arena code path is the same for every checkpoint and the saved weights must be bitwise equal anyway; the batched
-    pass covers every sequence for the saved pair's numbers."""
+    pass covers every sequence for the saved pair's numbers.
+
+    pack=k ("pack": 2, 2026-12-31, docs/ckpt-verify-speedup-2026-12-31.md; 0 = off): the same checks on the same steps with
+    less padding. A call has B / k rows of k x the longest sequence (as many decisions as before), filled with several whole
+    sequences each (the state is zeroed at each one's first step, as PPO windows do at an episode start), and a sequence
+    that is in the list several times as the same object (demo 'repeat') is computed once. The number of compared steps
+    must equal the sum of the sequence lengths, or the check fails."""
+    if type(pack) is not int or pack < 0 or (pack and batch % pack):
+        raise ValueError(f'pack must be 0 (off) or a whole number that divides batch={batch}, got {pack!r}')
     import types
     import numpy as np
 
@@ -295,35 +358,50 @@ def make_verify_saved_batched(V, batch=32, arena_sequences=24):
         jax, M = C.jax, C.M
         items = V.rehearsal_items(H)
         n = len(items)
+        t0 = time.time()
         pick = sorted(set(np.linspace(0, n - 1, min(arena_sequences, n)).round().astype(int).tolist())
                       | {int(np.argmax([len(s['labels']) for s in items]))})
         sub = types.SimpleNamespace(read_json=V.read_json, rehearsal_items=lambda _H: [items[i] for i in pick])
         res = make_verify_saved(sub)(H, ck)
         res['arena_sequences_checked'] = res.pop('sequences_checked')
+        t1 = time.time()
         import pilot_data as PD
         fparams, fbstats, _ = M.load_pair(ck / 'base.flax_model', ck / 'chain-head.flax_model')
-        if not hasattr(H, '_verify_unroll'):
-            H._verify_unroll = jax.jit(lambda p, bs, b: M.unroll(p, bs, M.init_state(b['labels'].shape[1]), b)[0])
         length = max(len(s['labels']) for s in items)
-        max_diff, argmax_equal, finite = 0.0, True, True
-        for i in range(0, n, batch):
-            part = items[i:i + batch]
-            real_n = len(part)
-            part = part + [part[-1]] * (batch - real_n)  # fixed shape: one compile
-            b = PD.batch(part, length=length)
+        if pack:
+            if not hasattr(H, '_verify_unroll_packed'):
+                H._verify_unroll_packed = jax.jit(
+                    lambda p, bs, b: M.unroll(p, bs, M.init_state(b['labels'].shape[1]), b, b['first'])[0])
+            fn, todo = H._verify_unroll_packed, list({id(s): s for s in items}.values())
+            batches = _packed_batches(np, PD, todo, batch // pack, length * pack)
+        else:
+            if not hasattr(H, '_verify_unroll'):
+                H._verify_unroll = jax.jit(lambda p, bs, b: M.unroll(p, bs, M.init_state(b['labels'].shape[1]), b)[0])
+            fn, todo = H._verify_unroll, items
+            batches = _plain_batches(np, PD, todo, batch, length)
+        max_diff, argmax_equal, finite, calls, steps = 0.0, True, True, 0, 0
+        for b, real_n in batches:
             real = b['real'][:, :real_n] > 0
             dev = jax.tree.map(C.jnp.asarray, {k: v for k, v in b.items()})
-            lm, lf = jax.device_get((H._verify_unroll(H.params, H.bstats, dev), H._verify_unroll(fparams, fbstats, dev)))
+            lm, lf = jax.device_get((fn(H.params, H.bstats, dev), fn(fparams, fbstats, dev)))
             lm, lf = np.asarray(lm)[:, :real_n][real], np.asarray(lf)[:, :real_n][real]
             ok_f = bool(np.isfinite(lm).all() and np.isfinite(lf).all())
             finite &= ok_f
             diff = float(np.max(np.abs(lm - lf))) if ok_f else float('inf')
             max_diff = max(max_diff, diff)
             argmax_equal &= bool((lm.argmax(-1) == lf.argmax(-1)).all())
+            calls += 1
+            steps += len(lm)
         tol = res['logit_tolerance']
         res.update(sequences_checked=n, batched_max_abs_logit_diff_memory_vs_saved=max_diff, batched_argmax_equal=argmax_equal,
                    batched_logits_finite=finite, verify='rl_speedup.verify_saved_batched')
         res['ok'] = bool(res['ok'] and max_diff <= tol and argmax_equal and finite)
+        if pack:
+            complete = steps == sum(len(s['labels']) for s in todo)
+            res.update(verify=f'rl_speedup.verify_saved_batched(pack={pack})', batched_unique_sequences=len(todo), batched_steps_checked=steps,
+                       batched_steps_complete=complete, batched_calls=calls,
+                       seconds=dict(arena_and_state=round(t1 - t0, 1), batched=round(time.time() - t1, 1)))
+            res['ok'] = bool(res['ok'] and complete)
         return res
     return verify_saved
 
