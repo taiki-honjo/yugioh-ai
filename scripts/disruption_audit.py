@@ -95,6 +95,8 @@ LINK_NEGATORS: Dict[int, Optional[frozenset]] = {
 GONE_EFFECT = ('墓地のこの|除外されているこのカード|除外状態のこのカード|このカードを墓地から|墓地からこのカード|'
                'このカードが[^。、]*(墓地へ送られ|墓地に存在|破壊され|除外され|リリースされ|リリースまたは|素材と)')
 HAND_EFFECT = 'このカードを手札から|手札のこのカード|このカードが手札'
+# 無効にする効果の文で、無効・破壊のほかに何かをすることを示す語（negation_benefit）
+GAIN = '特殊召喚|ドロー|手札|アップ|回復|ダメージ|セット|装備|コントロール|リリース|墓地|デッキ|除外|戻|置|素材|相手フィールド|相手の'
 
 # 自分の無効がかわされうる札。チェーンのどこかにあれば重ね打ちを許す。直近に使われていれば「無効が通った」とも推定しない。
 DODGES = {
@@ -125,6 +127,7 @@ class CardDB:
         self._hand_only: Dict[int, bool] = {}
         self._removal: Dict[int, bool] = {}
         self._link_neg: Dict[int, Optional[tuple]] = {}
+        self._benefit: Dict[int, bool] = {}
         self.path = path and Path(path)
         if path:
             con = sqlite3.connect(f'{Path(path).resolve().as_uri()}?immutable=1', uri=True)
@@ -187,13 +190,25 @@ class CardDB:
         return named == [k]
 
     def negation_benefit(self, code: int) -> bool:
-        """文面から補ったカードで、無効にした後に追加の有利効果があるか（リンドブルムのバウンス、ドラグーンの攻撃力上昇など）。"""
-        xs = (self._link_neg.get(self.base(code)) or ((),))[0]
-        return any(
-            'その後' in x
-            or re.search('無効にし(?:て)?(?:破壊|除外|デッキに戻)?し、[^。]*(?:アップ|手札|特殊召喚|ドロー|ダメージ|墓地|デッキ|除外|戻|セット|置|コントロール)', x)
-            for x in xs
-        )
+        """無効にすること以外に、文面上の有利効果があるか（リンドブルムのバウンス、ドラグーンやクリスタルウィングの攻撃力上昇など）。
+
+        コスト（「発動できる」より前）と、無効にしたカードを破壊・除外するだけの文、「発動できない」制約は数えない。"""
+        c = self.base(code)
+        if c not in self._benefit:
+            self._benefit[c] = any(map(self._gains, (self._parse_link_negation(c) or ((),))[0]))
+        return self._benefit[c]
+
+    @staticmethod
+    def _gains(clause: str) -> bool:
+        body = re.split('発動(?:できる|する)(?:（[^）]*）)?。', clause, maxsplit=1)[-1]
+        if 'その後' in body:
+            return True
+        for x in body.split('。'):
+            x = re.sub('その[^。、]*を無効に(?:する|して|し)?(?:破壊|除外|デッキに戻)?(?:する|す|し)?', '', x)
+            x = re.sub('^.*場合、(?:さらに)?', '', x)
+            if '発動できない' not in x and re.search(GAIN, x):
+                return True
+        return False
 
     def _parse_link_negation(self, c: int) -> Optional[tuple]:
         """文面から (直前のリンクを無効にする効果の文, チェーンできうる他の効果の文)。該当しなければ None。
@@ -371,6 +386,17 @@ class Finding:
 
 
 # ------------------------------------------------------------------ 判定
+def self_negate_mode(st: Step, db: CardDB) -> Optional[str]:
+    """st が自爆無効なら '' か 'benefit'（追加の有利効果あり）、そうでなければ None。盤面と過去の手は見ない。
+
+    監査（_Tracker.check）と対局時のガード（self_negate_guard.py）が同じ判定を使うための、唯一の定義。"""
+    if st.act != 'Activate' or st.message in ('select_option', 'select_yesno'):
+        return None
+    if not (st.chain and st.chain[-1] and st.chain[-1].player == st.player and db.is_link_negator(st.code, st.effect, st.spec)):
+        return None
+    return 'benefit' if db.negation_benefit(st.code) else ''
+
+
 def _faceup_monsters(st: Step) -> Optional[List[Card]]:
     """相手の表側モンスター。"""
     b = st.board()
@@ -461,9 +487,9 @@ class _Tracker:
             return None
         chain, fieldneg = st.chain, db.is_field_negator(st.code)
         # 1. 自爆無効
-        if chain and chain[-1] and chain[-1].player == st.player and db.is_link_negator(st.code, st.effect, st.spec):
-            return ('self_negate', db.name(chain[-1].code), '直前のチェーンは自分の発動。それを自分で無効にしている',
-                    'benefit' if db.negation_benefit(st.code) else '')
+        mode = self_negate_mode(st, db)
+        if mode is not None:
+            return 'self_negate', db.name(chain[-1].code), '直前のチェーンは自分の発動。それを自分で無効にしている', mode
         dodge = chain is None or any(x is None or db.is_dodge(x.code) for x in chain) or self._dodge_recent(st)
         targets = _candidates(self.g.steps, i) if fieldneg else None
         names = '・'.join(sorted({db.name(c.code) for c in targets or ()}))

@@ -97,8 +97,14 @@ def make_ppo_loss(M, base_loss, kl_coef, ent_coef_turn1):
         logits, values = M.unroll(params, batch_stats, chunk['init_state'], chunk, chunk['first'])
         logp = jax.nn.log_softmax(logits, -1)
         old_logp = jax.nn.log_softmax(chunk['old_logits'], -1)
+        mask = chunk['mask']
         a = chunk['actions'][..., None]
-        ratio = jnp.exp(jnp.take_along_axis(logp, a, -1)[..., 0] - jnp.take_along_axis(old_logp, a, -1)[..., 0])
+        log_ratio = jnp.where(
+            mask > 0,
+            jnp.take_along_axis(logp, a, -1)[..., 0] - jnp.take_along_axis(old_logp, a, -1)[..., 0],
+            0.0,
+        )
+        ratio = jnp.exp(log_ratio)
         adv = jax.lax.stop_gradient(chunk['advantages'])
         clipped = jnp.fmin(ratio * adv, jnp.clip(ratio, 1 - CONFIG['clip_coef'], 1 + CONFIG['clip_coef']) * adv)
         clipped = jnp.where(adv >= 0, clipped, jnp.fmax(clipped, CONFIG['dual_clip_coef'] * adv))
@@ -106,8 +112,7 @@ def make_ppo_loss(M, base_loss, kl_coef, ent_coef_turn1):
         v = M.value_loss(values, chunk['targets'])
         p = jnp.exp(logp)
         ent = -jnp.sum(jnp.where(p > 0, p * logp, 0.0), -1)
-        approx_kl = (ratio - 1) - jnp.log(ratio)
-        mask = chunk['mask']
+        approx_kl = (ratio - 1) - log_ratio
         n = jnp.maximum(jnp.sum(mask), 1.0)
         g = chunk['global_']
         turn1 = turn1_own(g).astype(jnp.float32) * mask

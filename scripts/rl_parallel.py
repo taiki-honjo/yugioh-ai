@@ -37,6 +37,7 @@ import traceback
 from pathlib import Path
 
 import rl_speedup as SP
+import self_negate_guard
 
 WORKER = Path(__file__).resolve().parent / 'rl_env_worker.py'
 SLOT_ATTRS = ('adapters', 'urgula', 'urgula_override')
@@ -168,6 +169,9 @@ def make_collect_segment(V, n_slots, card_tables, clamps, deckmap):
     clamps = the trainer's clamp Counter (worker clamp counts are added to it); deckmap = the trainer's seat -> deck dict
     (set by the patched V.seat_for, read right after it, as natural_env reads it)."""
     draw_fn = {}
+    guard = self_negate_guard.from_env()  # None unless YGO_SELF_NEGATE_GUARD is set (docs/self-negate-guard-2026-12-31.md)
+    if guard is not None and hasattr(V, 'battle'):
+        V.battle = self_negate_guard.wrap_battle(V.battle)
 
     def draw(jax, key, logits):
         if 'f' not in draw_fn:
@@ -181,6 +185,8 @@ def make_collect_segment(V, n_slots, card_tables, clamps, deckmap):
     def collect_segment(H, out, job, clock):
         C = H.C
         np, RT, E, M, jax = C.np, C.RT, C.E, C.M, C.jax
+        if guard is not None and hasattr(M, 'ppo_loss') and not getattr(M.ppo_loss, '_self_negate_safe', False) and getattr(M.ppo_loss, '__module__', '') == 'rlt_model':
+            M.ppo_loss = self_negate_guard.make_safe_ppo_loss(M)
         counts = collections.Counter()
         total, updates, window_index, episodes_started = 0, 0, 0, 0
         stop_reason, error, error_kind = None, None, None
@@ -338,8 +344,9 @@ def make_collect_segment(V, n_slots, card_tables, clamps, deckmap):
                 if role == 'learner':
                     new_state, logits, value, a = jax.device_get((new_state, logits, value, a))
                 else:
-                    new_state, a = jax.device_get((new_state, a))
-                    logits = value = None
+                    # the opponent's logits are only needed when the self-negate guard also covers its moves
+                    new_state, a, logits = jax.device_get((new_state, a, logits if guard is not None and guard.covers(role) else None))
+                    value = None
             for j, s in enumerate(group):
                 s.new_state = tuple(np.asarray(x[j:j + 1]) for x in new_state)
                 s.logits = None if logits is None else np.asarray(logits[j]).copy()
@@ -424,6 +431,12 @@ def make_collect_segment(V, n_slots, card_tables, clamps, deckmap):
                         controlled = H.message_type(s.obs, raw) == V.POSITION_MESSAGE
                         if final != raw and not controlled:
                             raise V.TechnicalError('position adapter changed a non-position action')
+                        if guard is not None:
+                            allowed = guard.apply(s.role, s.info, proxy.benchmark_snapshot, final, s.logits,
+                                                  np.random.default_rng((seeds[s.k], s.ep_dec['total'])).random())
+                            if allowed != final:  # as with the position adapter: no PPO loss on a replaced action
+                                final, controlled = allowed, True
+                                counts[f'self_negate_guard_{s.role}'] += 1
                         prev = dict(seat=s.tp, role=s.role, index=final, message_type=H.message_type(s.obs, final),
                                     card_code=H.card_code(s.obs, final))
                     pre = s.states[s.tp]
