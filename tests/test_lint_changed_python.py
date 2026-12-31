@@ -19,7 +19,10 @@ SCRIPT = REPO / 'scripts/lint_changed_python.py'
 WORKFLOW = REPO / '.github/workflows/python-lint.yml'
 
 
-class LintChangedPythonTest(unittest.TestCase):
+class LintRepoCase(unittest.TestCase):
+    """A throwaway repository and a PATH with only git; also used by test_lint_changed_shell.py."""
+    SCRIPT = SCRIPT
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -27,7 +30,7 @@ class LintChangedPythonTest(unittest.TestCase):
         self.bin = Path(tmp.name) / 'bin'
         self.root.mkdir()
         self.bin.mkdir()
-        # PATH holds only git, so a Ruff installed on this machine is never picked up.
+        # PATH holds only git, so a linter installed on this machine is never picked up.
         (self.bin / 'git').symlink_to(shutil.which('git'))
         self.env = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
         self.env['PATH'] = str(self.bin)
@@ -53,7 +56,7 @@ class LintChangedPythonTest(unittest.TestCase):
         return self.git('rev-parse', 'HEAD')
 
     def run_script(self, *args, cwd=None):
-        return subprocess.run([sys.executable, str(SCRIPT), *args], cwd=cwd or self.root, env=self.env,
+        return subprocess.run([sys.executable, str(self.SCRIPT), *args], cwd=cwd or self.root, env=self.env,
                               capture_output=True, text=True)
 
     def listed(self, *args, cwd=None):
@@ -61,14 +64,19 @@ class LintChangedPythonTest(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         return proc.stdout.splitlines()
 
-    def fake_ruff(self, code):
-        log = self.bin / 'ruff.json'
-        ruff = self.bin / 'ruff'
-        ruff.write_text(f'#!{sys.executable}\nimport json, os, sys\n'
+    def fake_linter(self, name, code):
+        log = self.bin / f'{name}.json'
+        tool = self.bin / name
+        tool.write_text(f'#!{sys.executable}\nimport json, os, sys\n'
                         f'json.dump([os.getcwd(), sys.argv[1:]], open({str(log)!r}, "w"))\n'
                         f'raise SystemExit({code})\n')
-        ruff.chmod(0o755)
+        tool.chmod(0o755)
         return log
+
+
+class LintChangedPythonTest(LintRepoCase):
+    def fake_ruff(self, code):
+        return self.fake_linter('ruff', code)
 
     def test_selects_only_live_python_in_target_dirs(self):
         wanted = ['duel_arena/server.py', 'scripts/a b.py', 'scripts/docker/guard.py',
