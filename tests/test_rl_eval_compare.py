@@ -16,8 +16,8 @@ LEARNER = 'SELF_NEGATE_GUARD scope=learner cdb=/x\n'
 READY = 'LOG ' + json.dumps(dict(event='eval-worker-ready')) + '\n'
 
 
-def task(label, kind='battles'):
-    return json.dumps(dict(event='eval-task', label=label, kind=kind)) + '\n'
+def task(label, kind='battles', task_id='0001-001.json'):
+    return json.dumps(dict(event='eval-task', task=task_id, label=label, kind=kind)) + '\n'
 
 
 def game(opp, pair, seat, outcome, seed=None, **over):
@@ -39,8 +39,10 @@ class EvalCase(unittest.TestCase):
         run = self.root / name
         (run / 'evals').mkdir(parents=True)
         hashes = {o: dict(deck=o.title(), base_sha256=f'base-{o}', head_sha256=f'head-{o}') for o in OPPS}
-        config = dict(seed=seed, start=dict(deck='Yummy', base_sha256=model, head_sha256=model), rl=dict(eval_pairs=pairs),
-                      opponents={**hashes, **(opponents or {})}, **config_over)
+        config = {**dict(seed=seed, start=dict(deck='Yummy', base_sha256=model, head_sha256=model), rl=dict(eval_pairs=pairs),
+                         self_opponent=False, opponents={**hashes, **(opponents or {})}), **config_over}
+        if config.get('self_opponent') is None:
+            config.pop('self_opponent', None)
         (run / 'config.json').write_text(json.dumps(config))
         battles = {o: {k: sum(g['result'].get('outcome') == w for g in gs) for k, w in
                        (('wins', 'win'), ('losses', 'loss'), ('draws', 'draw'))} for o, gs in played.items()}
@@ -105,6 +107,10 @@ class ConditionTest(EvalCase):
         self.assertWarns_(self.build(good, self.root / 'b'), 'A: ', '確認できない', 'worker1: 不明')
         lost = self.make('c', games(), workers=[LEARNER + READY + mine], async_eval=dict(workers=2))
         self.assertWarns_(self.build(lost, self.root / 'b'), 'A: ', '確認できない', 'worker1: 不明')
+        # 同じワーカーの .out に 1 件だけ残り、.jsonl に別タスクが残る（部分上書き）場合も不明を混ぜて警告する
+        partial = self.make('d', games(), workers=[LEARNER + READY + task('start', task_id='t1')])
+        (partial / 'eval-queue/worker0.jsonl').write_text(task('start', task_id='t1') + task('start', task_id='t2'))
+        self.assertWarns_(self.build(partial, self.root / 'b', strict=True), 'A d', '混在', 'worker0: scope=learner / 不明')
 
     def test_guard_is_not_inherited_by_a_later_process(self):
         a = self.make('a', games(), workers=[LEARNER + READY + task('s0010') + READY + task('start')])
@@ -142,6 +148,13 @@ class ConditionTest(EvalCase):
             self.assertEqual(C.main(['--a', str(a), '--b', str(b), '--strict']), 1)
         rep = self.build(*(self.make(n, games(), n, self_opponent=True) for n in 'cd'))
         self.assertWarns_(rep, 'A c', '設定にある相手の結果がない', 'self')
+        # self_opponent 省略時は既定で有効なので、両側から self が欠けても警告し --strict を止める
+        e, f = (self.make(n, games(), n, self_opponent=None) for n in 'ef')
+        rep = self.build(e, f, strict=True)
+        self.assertWarns_(rep, 'A e', '設定にある相手の結果がない', 'self')
+        self.assertWarns_(rep, 'B f', '設定にある相手の結果がない', 'self')
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(C.main(['--a', str(e), '--b', str(f), '--strict']), 1)
 
     def test_opponent_list_and_missing_hash(self):
         rep = self.build(self.make('a', games()), self.make('b', games(opps=('clown', 'lddm')), 'b'))

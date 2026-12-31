@@ -119,6 +119,13 @@ class TimeTest(RunCase):
         self.assertIn('1 回は直前イベントとの差による推定値', R.render(r))
         self.assertIn('推定を含む', R.render_comparison([r, r]))
 
+    def test_unknown_checkpoint_time_is_not_shown_as_zero_estimate(self):
+        self.log(dict(event='checkpoint', id='start', ok=True))
+        r = self.analyze()
+        comp = R.render_comparison([r, r])
+        self.assertIn('-（時間不明）', comp)
+        self.assertNotIn('0（推定を含む）', comp)
+
     def test_restart_excludes_each_first_segment(self):
         self.log(self.start(), self.seg(1, 100, 2, 100, 80, 0), self.seg(2, 150, 2, 50, 82, 0),
                  self.start(160), self.seg(3, 260, 2, 100, 90, 0), self.seg(4, 300, 2, 50, 94, 0))
@@ -236,7 +243,8 @@ class CategoryTest(RunCase):
         self.assertEqual(none['miss_coverage'], dict(target_batches=5, counted_batches=4, excluded_batches=1, coverage=0.8))
         self.assertIn('完全集計ではない', text)
         self.assertIn('復習 8 バッチのうち 7、除外 1、カバー率 87.50%', text)
-        self.assertIn('4/5（80.0%）', text)
+        self.assertIn('4/5（80.0%・除外1）', text)
+        self.assertIn('100.0%', text)
 
     def test_missing_accuracy_lowers_only_the_miss_coverage(self):
         self.finished()

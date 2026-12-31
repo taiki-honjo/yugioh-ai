@@ -457,7 +457,18 @@ def checkpoint_basis(ck: dict) -> str:
 
 
 def cover(c: dict) -> str:
-    return f"{num(c['counted_batches'])}/{num(c['target_batches'])}" + (f"（{pct(c['coverage'])}）" if c['excluded_batches'] else '')
+    if not c['target_batches']:
+        return '0/0'
+    ex = f"・除外{num(c['excluded_batches'])}" if c['excluded_batches'] else ''
+    return f"{num(c['counted_batches'])}/{num(c['target_batches'])}（{pct(c['coverage'])}{ex}）"
+
+
+def checkpoint_cell(ck: dict) -> str:
+    if ck['count'] and ck['unknown'] == ck['count']:
+        return '-（時間不明）'
+    guessed = ck['estimated'] - ck['unknown']
+    tags = (['推定'] if guessed else []) + (['時間不明'] if ck['unknown'] else [])
+    return num(ck['seconds']) + (f"（{'・'.join(tags)}を含む）" if tags else '')
 
 
 def render(r: dict) -> str:
@@ -521,7 +532,7 @@ def render_comparison(reports: list[dict]) -> str:
         rows.append([r['run'], '完了' if r['complete'] else '未完了', r['segments'], num(r['updates']), num(x, 3),
                      '基準' if r is reports[0] else f'{100 * (x / base - 1):+.1f}%' if x and base else '-',
                      pct(b['rehearsal']['fill_rate']), pct(b['ppo']['fill_rate']), num(r['segment_seconds'] / 3600, 2),
-                     num(r['checkpoints']['seconds']) + ('（推定を含む）' if r['checkpoints']['estimated'] else '')])
+                     checkpoint_cell(r['checkpoints'])])
     return '=== 比較 ===\n' + table(rows)
 
 

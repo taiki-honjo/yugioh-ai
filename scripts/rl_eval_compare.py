@@ -54,13 +54,18 @@ def scope_of(x) -> str:
     return f"scope={x.get('scope') if isinstance(x, dict) else x}"
 
 
-def scan_guard_log(path: Path, label: str) -> tuple[bool, set[str]]:
-    """(この評価の対局を担当した記録があるか, そのときのガード)。担当の記録がなければ、ログ全体に出るガードを返す。
+def task_key(d: dict) -> tuple:
+    return (d.get('task'), d.get('opp'))
+
+
+def scan_guard_log(path: Path, label: str) -> tuple[bool, set[str], Counter]:
+    """(この評価の対局を担当した記録があるか, そのときのガード, 対局タスクの件数)。担当の記録がなければ、ログ全体に出るガードを返す。
 
     ガードの行はプロセスの起動時に出る。追記されたログで前のプロセスの記録を引き継がないよう、起動の記録ごとに切り替える。"""
     pending = current = None
     used: set[str] = set()
     every: set[str] = set()
+    tasks: Counter = Counter()
     with path.open(errors='replace') as f:
         for line in f:
             if m := GUARD_LINE.match(line):
@@ -70,9 +75,12 @@ def scan_guard_log(path: Path, label: str) -> tuple[bool, set[str]]:
             d = event_of(line)
             if d.get('event') in ('eval-worker-ready', 'start'):
                 current, pending = pending, None
-            elif is_battle_task(d, label) or (d.get('event') == 'eval' and d.get('label') == label):
+            elif is_battle_task(d, label):
                 used.add(current or NO_GUARD)
-    return bool(used), used or every or {NO_GUARD}
+                tasks[task_key(d)] += 1
+            elif d.get('event') == 'eval' and d.get('label') == label:
+                used.add(current or NO_GUARD)
+    return bool(used), used or every or {NO_GUARD}, tasks
 
 
 def event_of(line: str) -> dict:
@@ -102,12 +110,20 @@ def worker_guards(run: Path | None, config: dict, label: str) -> dict[str, set[s
     joined, guards, logged = set(), {}, False
     for n in sorted(names):
         out, rows = queue / f'{n}.out', queue / f'{n}.jsonl'
-        seen, guards[n] = scan_guard_log(out, label) if out.is_file() else (False, {UNKNOWN_GUARD})
-        if not seen and rows.is_file():
+        seen, guards[n], out_tasks = scan_guard_log(out, label) if out.is_file() else (False, {UNKNOWN_GUARD}, Counter())
+        if rows.is_file():
+            row_tasks: Counter = Counter()
             with rows.open(errors='replace') as f:
-                seen = any(is_battle_task(event_of(line), label) for line in f)
-            if seen:  # 担当したのに .out に残っていない（再起動で上書きされたなど）
-                guards[n] = {UNKNOWN_GUARD}
+                for line in f:
+                    d = event_of(line)
+                    if is_battle_task(d, label):
+                        row_tasks[task_key(d)] += 1
+            if row_tasks:
+                missing_in_out = any(v > out_tasks[k] for k, v in row_tasks.items())
+                if not seen:  # 担当したのに .out に残っていない（再起動で上書きされたなど）
+                    seen, guards[n] = True, {UNKNOWN_GUARD}
+                elif missing_in_out:  # .out に一部タスクしか残っていない（部分上書きなど）
+                    guards[n] = guards[n] | {UNKNOWN_GUARD}
         if seen or not (out.is_file() or rows.is_file()):  # 記録が丸ごとないワーカーは、不参加と決められない
             joined.add(n)
             logged |= seen
@@ -160,7 +176,7 @@ def load_source(path: Path) -> dict:
     label = data.get('label') or file.stem
     guard = read_guard(run, c, data['games'], label)
     configured = set(c.get('opponents') or {})
-    if c.get('self_opponent', 'self' in (c.get('schedule') or [])):
+    if config is not None and c.get('self_opponent', True):
         configured.add('self')
     return dict(name=run.name if run else file.name, file=str(file), label=label, has_config=config is not None,
                 guard=' / '.join(guard['values']), guard_values=guard['values'], guard_by=guard['by'], configured=configured,
