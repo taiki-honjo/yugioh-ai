@@ -121,11 +121,24 @@ def main(argv: list[str] | None = None) -> int:
     if str(REPO) not in sys.path:
         sys.path.insert(0, str(REPO))
     suite = unittest.TestSuite(load(m) for m in args.modules or SUITE)
+    loaded = list(cases(suite))
+    failed_loads = [c for c in loaded if type(c).__name__ == '_FailedTest']
     if args.list:
-        for case in cases(suite):
+        if failed_loads:
+            print('[run-ci-tests] テストの読み込みに失敗しました:',
+                  *(f'  {c.id()}: {getattr(c, "_exception", "")}' for c in failed_loads),
+                  sep='\n', file=sys.stderr)
+            return 1
+        for case in loaded:
             print(case.id())
         return 0
+    if not loaded:
+        print('[run-ci-tests] 実行対象のテストが 0 件でした。SUITE と除外設定を確認してください。', file=sys.stderr)
+        return 1
     result = unittest.TextTestRunner(verbosity=2).run(suite)
+    if result.testsRun == 0:
+        print('[run-ci-tests] 実行対象のテストが 0 件でした。SUITE と除外設定を確認してください。', file=sys.stderr)
+        return 1
     if args.fail_on_skip and result.skipped:
         print(f'[run-ci-tests] {len(result.skipped)} 件がスキップされました。環境を直すか、理由を付けて SUITE の除外に登録してください:',
               *(f'  {case.id()}: {why}' for case, why in result.skipped), sep='\n', file=sys.stderr)
