@@ -160,6 +160,14 @@ class FillTest(RunCase):
         self.assertAlmostEqual(b['ppo']['fill_rate'], (26 + 29) / (32 + 64))
         self.assertAlmostEqual(b['ppo']['loss_fill_rate'], (21 + 27) / 96)
 
+    def test_compact_update_is_noted(self):
+        self.finished()
+        noted = lambda: [x for x in self.analyze()['notes'] if 'compact_update' in x]
+        self.assertEqual(noted(), [])
+        cfg = dict(CONFIG, speedup=dict(CONFIG['speedup'], compact_update=dict(actions=[32])))
+        (self.run_dir / 'config.json').write_text(json.dumps(cfg))
+        self.assertEqual(len(noted()), 1)
+
     def test_changed_index_is_not_trusted(self):
         self.finished()
         self.index('demos/base', [dict(case_id='b1', ok=True, kind='none', decisions=101, loss_steps=90),
