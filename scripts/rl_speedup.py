@@ -32,8 +32,11 @@ Nothing here changes what is learned or what is checked; each piece is a cheaper
      rehearsal batch instead of the padded [T, B] x 160 cards x 128 actions. Needs single_vjp. Same function and
      gradient, different summation order (rounding-level differences, not bitwise).
 """
+import sys
 import time
 from collections import Counter
+
+import rl_focus
 
 TIMES = Counter()
 
@@ -56,6 +59,9 @@ def make_update_step(M, lam=None, split_clip=None):
     import jax.numpy as jnp
     import optax
     lam_fixed = lam
+    caller = sys._getframe(1).f_globals
+    if caller.get('M') is M:  # elf_train: refuse a wrong ppo_batch.extra_per_batch before anything runs (rl_focus)
+        rl_focus.check_trainer(caller)
     if split_clip is not None:
         c_ppo, c_reh = split_clip
         if not (c_ppo > 0 and c_reh > 0):

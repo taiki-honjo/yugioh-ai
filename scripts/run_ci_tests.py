@@ -59,6 +59,7 @@ SUITE: dict[str, dict[str, str]] = {
         'WrongModel': JAX,
     },
     'test_rl_eval_compare': {},
+    'test_rl_focus': {'NumpyTest': 'numpy と未追跡の elf_train.py が必要'},
     'test_rl_run_report': {},
     'test_run_ci_tests': {},
     'test_self_negate_guard': {

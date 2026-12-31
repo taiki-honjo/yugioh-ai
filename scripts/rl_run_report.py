@@ -15,6 +15,8 @@ RUN は log.jsonl・config.json・segments/*/minibatches.jsonl がある学習�
   ・復習損失はバッチ内の有効ラベル全体の平均なので、手本の重みは「その有効ラベル数 / バッチの有効ラベル数」。
   ・checkpoint の時間は記録値（seconds）を使う。ないときだけ直前イベントとの差で代え、推定値と明示する。
   ・索引の欠けなどで有効ラベルをカテゴリに割り当てられないバッチは、重み・ミスの集計から除く。除いた数とカバー率を出す。
+  ・「追加手本の合計」は elf_extra_demos の全カテゴリの和。ppo_batch.extra_per_batch（重点学習、scripts/rl_focus.py）があるランでは、
+    期待抽選比をその本数から出し、バッチごとの追加手本の本数が設定どおりかも確かめる。
   ・ミスはバッチ単位でしか記録されない。カテゴリ別には、確実な下限・上限と、最小二乗による推定（±標準誤差）を出す。
 """
 from __future__ import annotations
@@ -28,6 +30,9 @@ from pathlib import Path
 import sys
 from typing import Iterable, Iterator
 import unicodedata
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import rl_focus  # noqa: E402
 
 UPDATE_KEYS = ('update_step', 'update_fetch')
 WALL_KEYS = ('update_fetch', 'update_step', 'update_prep', 'env_wait', 'act_infer', 'act_host')
@@ -172,15 +177,17 @@ def load_demos(config: dict, run: Path, root: Path | None, notes: list[str]) -> 
     cases, cats, whole = {}, {}, bool(base)
     if not base:
         notes.append('config に elf_base_demos がないので、基本手本は id の接頭辞で分類する')
+    split = str(config.get('train_split') or 'train')
     for spec in specs:
         where = root or find_root(run, spec['path'])
-        index = where / spec['path'] / 'train-index.json' if where else None
+        idx_name = f'{split}-index.json' if spec['base'] else 'train-index.json'
+        index = where / spec['path'] / idx_name if where else None
         try:
             rows = json.loads(index.read_text()) if index else None
         except (OSError, ValueError):
             rows = None
         if rows is None:
-            notes.append(f"手本の索引を読めない: {spec['path']}/train-index.json")
+            notes.append(f"手本の索引を読めない: {spec['path']}/{idx_name}")
             whole = False
             continue
         for r in rows:
@@ -191,7 +198,7 @@ def load_demos(config: dict, run: Path, root: Path | None, notes: list[str]) -> 
                 notes.append(f"手本 id が複数の索引にある: {r['case_id']}（先の索引に数える）")
                 continue
             cases[r['case_id']] = dict(category=name, length=r.get('decisions'), labels=r.get('loss_steps'))
-            c = cats.setdefault(name, dict(unique_cases=0, repeat=spec['repeat'], sequences=0))
+            c = cats.setdefault(name, dict(unique_cases=0, repeat=spec['repeat'], sequences=0, base=spec['base']))
             c['unique_cases'] += 1
             c['sequences'] += spec['repeat']
     return cases, cats, whole
@@ -296,6 +303,12 @@ def fit_rows(files: list[tuple[Path, int]], cases: dict) -> Iterator[tuple[dict[
 
 def analyze_minibatches(run: Path, config: dict, log: dict, root: Path | None, notes: list[str]) -> dict:
     cases, cats, whole = load_demos(config, run, root, notes)
+    try:
+        focus = rl_focus.settings(config)
+    except (TypeError, ValueError) as e:
+        focus = None
+        notes.append(f'重点学習の設定を読めないので、一様抽選として扱う: {e}')
+    extra_count: Counter = Counter()  # 復習バッチごとの (本数, 追加手本の本数)。分類できない手本があれば None
     speed = config.get('speedup') or {}
     longest = (log['data'] or {}).get('max_length') or (max((c['length'] or 0 for c in cases.values()), default=0) if whole else None)
     reh_buckets = ([b for b in speed.get('reh_buckets') or [] if b < longest] + [longest]) if longest else None
@@ -347,6 +360,8 @@ def analyze_minibatches(run: Path, config: dict, log: dict, root: Path | None, n
                 stat[cat]['copy_draws'] += '#' in x
                 drawn[cat].add(case)
                 seen.add(cat)
+            kinds = [cats[i['category']]['base'] if i else None for i in infos]
+            extra_count[None if None in kinds else (len(names), kinds.count(False))] += 1
             here, misses = assign_labels(m, cases)
             for cat in seen:
                 stat[cat]['batches'] += 1
@@ -395,13 +410,22 @@ def analyze_minibatches(run: Path, config: dict, log: dict, root: Path | None, n
         return dict(target_batches=target, counted_batches=counted, excluded_batches=target - counted, coverage=ratio(counted, target))
     draws = sum(s['draws'] for s in stat.values())
     pool = sum(c['sequences'] for c in cats.values()) if whole else None
+    pools = {b: sum(c['sequences'] for c in cats.values() if c['base'] == b) for b in (True, False)}
+
+    def expected(c):
+        if not pool:
+            return None
+        if not focus:
+            return ratio(c['sequences'], pool)
+        size, k = focus
+        return ratio(c['sequences'] * (size - k if c['base'] else k), size * pools[c['base']])
     rows = []
     for cat in dict.fromkeys([*cats, *sorted(stat)]):
         s, c, k = stat[cat], cats.get(cat), stat[cat]['miss_labels']
         est = rates.get(cat)
         rows.append(dict(
             category=cat, unique_cases=c and c['unique_cases'], repeat=c and c['repeat'], sequences=c and c['sequences'],
-            expected_draw_share=ratio(c['sequences'], pool) if c and pool else None,
+            expected_draw_share=expected(c) if c else None,
             draws=s['draws'], draw_share=ratio(s['draws'], draws), original_draws=s['draws'] - s['copy_draws'],
             copy_draws=s['copy_draws'], distinct_cases_drawn=len(drawn[cat]), batches=s['batches'], labels=s['labels'],
             label_coverage=coverage(s['batches'], s['label_batches']), miss_coverage=coverage(s['batches'], s['miss_batches']),
@@ -409,7 +433,23 @@ def analyze_minibatches(run: Path, config: dict, log: dict, root: Path | None, n
             batch_weight=ratio(share[cat], tally['label_known']),
             miss_rate_low=ratio(s['miss_low'], k), miss_rate_high=ratio(s['miss_high'], k),
             miss_rate_estimate=est and est[0], miss_rate_stderr=est and est[1]))
-    return dict(updates=tally['updates'], rehearsal_updates=tally['rehearsals'], no_rehearsal_updates=tally['no_rehearsal'],
+    extra = [r for r in rows if r['category'] in cats and not cats[r['category']]['base']]
+
+    def total(key):
+        return None if any(r[key] is None for r in extra) else sum(r[key] for r in extra)
+    group = dict(unique_cases=total('unique_cases'), sequences=total('sequences'), unclassified_batches=extra_count[None],
+                 **{k: total(k) for k in ('expected_draw_share', 'draws', 'draw_share', 'labels', 'label_share', 'batch_weight')}) if extra else None
+    checked = None
+    if focus:
+        good, seen_batches = extra_count[focus], sum(extra_count.values())
+        checked = dict(batch=focus[0], extra_per_batch=focus[1], batches=seen_batches, as_configured=good, unclassified=extra_count[None],
+                       mismatched=seen_batches - good - extra_count[None])
+        if checked['mismatched']:
+            notes.append(f"重点学習の本数が設定（{focus[0]} 本中 {focus[1]} 本）と違う復習バッチ {checked['mismatched']} 件")
+        if checked['unclassified']:
+            notes.append(f"索引にない手本があり、重点学習の本数を確かめられない復習バッチ {checked['unclassified']} 件")
+    return dict(focused_rehearsal=checked, extra_demos=group,
+                updates=tally['updates'], rehearsal_updates=tally['rehearsals'], no_rehearsal_updates=tally['no_rehearsal'],
                 missing_segments=missing, short_segments=short, unlogged_segments=open_rows,
                 rehearsal=reh.result(), ppo=ppo.result(), categories=rows,
                 label_coverage=coverage(tally['rehearsals'], tally['label_known']),
@@ -518,7 +558,13 @@ def render(r: dict) -> str:
                      num(c['distinct_cases_drawn']), num(c['labels']), pct(c['label_share'], 2), pct(c['batch_weight'], 2),
                      cover(c['label_coverage']), cover(c['miss_coverage']),
                      f"{pct(c['miss_rate_low'])}〜{pct(c['miss_rate_high'])}", est])
-    out += [table(rows), '  実重み = バッチ内の有効ラベルに占める割合の平均（損失はバッチ内ラベルの平均）。λ と勾配クリップは含まない。',
+    out.append(table(rows))
+    if g := b['extra_demos']:
+        out.append(f"  追加手本の合計: 抽選 {num(g['draws'])}（{pct(g['draw_share'], 2)}、期待 {pct(g['expected_draw_share'], 2)}）、"
+                   f"有効ラベル {num(g['labels'])}（{pct(g['label_share'], 2)}）、実重み {pct(g['batch_weight'], 2)}")
+    if f := b['focused_rehearsal']:
+        out.append(f"  重点学習: {f['batch']} 本中 {f['extra_per_batch']} 本を追加手本から抽選。設定どおりのバッチ {num(f['as_configured'])}/{num(f['batches'])}")
+    out += ['  実重み = バッチ内の有効ラベルに占める割合の平均（損失はバッチ内ラベルの平均）。λ と勾配クリップは含まない。',
             '  重み集計・ミス集計 = そのカテゴリが出たバッチのうち、集計できた数。',
             '  ミスはバッチ単位の記録しかない。下限〜上限は確実な範囲、推定は最小二乗（0〜100% を外れることもある）。']
     if r['notes']:
