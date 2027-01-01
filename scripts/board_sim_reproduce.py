@@ -108,7 +108,7 @@ def get_ints(obj: Any, key: str, where: str) -> list[int]:
 
 def card_key(card: dict) -> tuple:
     """同じ応答の中で、カードを見分けるための組。"""
-    return tuple(card.get(k) for k in ('code', 'controller', 'location', 'sequence', 'overlay', 'overlay_sequence'))
+    return tuple(card.get(k) for k in ('code', 'controller', 'location', 'sequence', 'overlay', 'overlay_sequence', 'description'))
 
 
 def check_place(place: Any, where: str) -> None:
@@ -123,6 +123,8 @@ def check_card(card: Any, where: str, *numbers: str) -> None:
     get_int(card, 'code', where)
     check_place(card, where)
     need(card.get('overlay', True) is True, where, 'overlay が true ではありません')
+    if 'overlay' in card:
+        get_int(card, 'overlay_sequence', where)
     for key in (*numbers, *(k for k in ('description', 'overlay_sequence') if k in card)):
         get_int(card, key, where)
 
@@ -388,6 +390,7 @@ class Reproducer:
         self.picks: list[dict] = []                   # そのうち、まだ選んでいないカード
         self.taken: list[dict] = []                   # もう選んだカード
         self.automatic = 0                            # そのうち、最初の問い合わせの前に自動で選ばれた枚数（合計を合わせる選択だけ）
+        self.initial_sum_options: list[dict] = []     # select_sum の最初の問い合わせで提示された候補カード
         self.last: Optional[dict] = None              # 直前にカードを選んだ問い合わせ（続きかどうかの確認に使う）
         self.log: list[dict] = [{'index': r['index'], 'step': r['step'], 'prompt': r['prompt'], 'type': r['action']['type'],
                                  'result': 'pending', 'decisions': [], 'notes': []} for r in self.responses]
@@ -562,8 +565,10 @@ class Reproducer:
             return self.deny(e, '選んだカードを外す操作は、こちらのエンジンでは再現できません')
         if s['message'] in ('select_card', 'select_tribute') and bool(chosen_count(s)) != bool(listed.get('selected')):
             return self.deny(e, '選択の途中かどうかが、サイトと違います')
-        if action['type'] != 'select_cards':
+        if action['type'] == 'finish_selection':
             return next((a for a in s['actions'] if a['finish']), None)
+        if action['type'] == 'cancel_selection':
+            return next((a for a in s['actions'] if a['act'] == 'Cancel' and not a['finish']), None)
         return next((a for c in action['cards'] if (a := self.find_card(s, c, s['actions'], e))), None)
 
     def skippable(self, e: dict) -> Optional[str]:
@@ -576,7 +581,8 @@ class Reproducer:
             return '手札のシャッフル（こちらのエンジンには無い）'
         if kind == 'finish_selection':  # 直前までに選んだカードだけで終える。こちらでも同じカードを選んで、選択が終わっている
             before = self.responses[e['index'] - 1] if e['index'] else None
-            if c.get('selected') and before and before['prompt'] == prompt and before['action']['type'] == 'select_cards':
+            if (c.get('selected') and before and before['prompt'] == prompt
+                    and before['candidates']['player'] == c['player'] and before['action']['type'] == 'select_cards'):
                 return '選択の終了（こちらでは自動で終わった）'
         if prompt == 'sort':  # こちらのエンジンは常に既定の順。既定の順は 0, 1, 2, … と同じ
             if kind == 'sort_default' or action['order'] == sorted(action['order']):
@@ -616,6 +622,7 @@ class Reproducer:
             if e['action']['type'] == 'select_cards':
                 self.source, self.picks, self.taken = e, list(e['action']['cards']), []
                 self.automatic = chosen_count(s) if s['message'] == 'select_sum' else 0
+                self.initial_sum_options = [c for a in s['actions'] if not a['finish'] and (c := option_card(s, a))] if s['message'] == 'select_sum' else []
                 return self.pick(s), 'matched', e
             self.record_remarks(e, remarks)
             return a, 'matched', e
@@ -672,9 +679,24 @@ class Reproducer:
             names = '、'.join(self.cards.name(c['code']) for c in self.picks)
             if len(self.picks) != self.automatic:
                 raise Mismatch(f'こちらのエンジンの選択が終わったか、別の問い合わせに移ったのに、まだ選んでいないカードがあります: {names}')
+            # 合計選択で問い合わせ前に自動で選ばれたカードは、最初の問い合わせの選択肢に含まれないはずのカードと一致する必要がある
+            remaining = list(self.initial_sum_options)
+            unoffered = []
+            for c in self.source['candidates'].get('cards', ()):
+                hit = next((i for i, opt in enumerate(remaining) if self.listed(opt, c)), None)
+                if hit is not None:
+                    remaining.pop(hit)
+                else:
+                    unoffered.append(c)
+            unmatched = list(unoffered)
+            for p in self.picks:
+                hit = next((i for i, u in enumerate(unmatched) if self.listed(u, p) and (p['code'] == u['code'] or self.same(p['code'], u['code']))), None)
+                if hit is None:
+                    raise Mismatch(f'自動で選ばれたと確認できないカードが残っています: {names}')
+                unmatched.pop(hit)
             self.note(self.source, f'どの組み合わせにも必要なので、問い合わせの前に自動で選ばれた: {names}')
             self.entry(self.source)['result'] = 'matched'
-        self.source, self.picks, self.taken, self.automatic = None, [], [], 0
+        self.source, self.picks, self.taken, self.automatic, self.initial_sum_options = None, [], [], 0, []
 
     def continues(self, s: dict) -> bool:
         """「選択を終える」を選べるとき、次の応答が同じ選択の続き（1 枚ずつ選ぶ形）か。"""
@@ -709,7 +731,7 @@ class Reproducer:
 
     @staticmethod
     def opponent(s: dict) -> dict:
-        """相手は何もしない（手本の passive と同じ選び方）。"""
+        """相手は何もしない（手本の passive と同じ選び方）。パスやフェイズ終了がない必須問い合わせは止める。"""
         for a in s['actions']:
             if a['act'] == 'Cancel' or a['finish']:
                 return a
@@ -717,7 +739,7 @@ class Reproducer:
             for a in s['actions']:
                 if a['phase'] == phase:
                     return a
-        return s['actions'][0]
+        raise Mismatch(f'相手側（to_play=1）にサイトにない必須問い合わせ（{s["message"]}）が発生しました')
 
     # 実行 ------------------------------------------------------------------------
 
@@ -955,6 +977,7 @@ def record_blockers(result: dict) -> list[str]:
         (not result['goal_reached'], '目標盤面に届いていない'),
         (result['lua_errors'], f'カードスクリプトのエラーが {result["lua_errors"]} 件ある'),
         (result['turn_count'] != 2 or result['chain_size'], f'1 ターン目が終わった直後で止まっていない（{result["turn_count"]} ターン目）'),
+        (any(d['turn'] != 1 for d in result['decisions']), '2 ターン目以降の選択が含まれている'),
         (not own_moves(result), '1 ターン目の自分の手が無い')) if bad]
 
 

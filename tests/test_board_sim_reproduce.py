@@ -812,5 +812,54 @@ class Process(unittest.TestCase):
         self.assertIn('probe_container.sh', err.getvalue())
 
 
+class ReReviewRegressions(Case):
+    def test_opponent_mandatory_prompt_stops_and_turn2_move_blocks_record(self):
+        # 相手側にパスできない必須問い合わせ（announce_number 等）が出たら先頭候補を勝手に選ばず止める
+        opp_num = ask('announce_number', opt('Declare', '', 0, number=1), opt('Declare', '', 0, number=2), to_play=1)
+        result, _ = self.play(route([END]), ask('select_idlecmd', END_PHASE), opp_num)
+        self.assertEqual((result['status'], result['record']), ('diverged', None))
+        self.assertIn('相手側', result['failure']['reason'])
+        # 2ターン目の選択をしてから止まった場合は hist 記録を出さない
+        turn2_chain = ask('select_chain', CANCEL, turn=2, chain=1)
+        result, _ = self.play(route([END]), ask('select_idlecmd', END_PHASE), turn2_chain, TURN_2)
+        self.assertEqual(result['status'], 'complete')
+        self.assertIsNone(result['record'])
+        self.assertTrue(any('2 ターン目' in b for b in result['record_blockers']))
+
+    def test_sum_automatic_prefix_must_match_unoffered_card(self):
+        # エンジンは A を自動選択して [B, C] を提示。サイトは [B, C] を選んだのに、エンジンで C を選んだあと B が残るのは不一致
+        a, b, c = card(A, 'mzone', 0), card(B, 'mzone', 1), card(C, 'mzone', 2)
+        step = select([b, c], [{**a, 'sum': 1}, {**b, 'sum': 1}, {**c, 'sum': 1}], prompt='select_sum', mandatory=[], sum=2)
+        p1 = ask('select_sum', opt('Select', 'm2', B), opt('Select', 'm3', C), multi=1,
+                 cards=[(A, 'mzone', 0), (B, 'mzone', 1), (C, 'mzone', 2)])
+        result, _ = self.play(route([step, END]), p1, ask('select_idlecmd', END_PHASE), TURN_2)
+        self.assertEqual(result['status'], 'diverged')
+        self.assertIn('自動で選ばれたと確認できない', result['failure']['reason'])
+
+    def test_cancel_is_not_finish_and_finish_skip_checks_player(self):
+        # cancel_selection は finish=True の選択肢に照合しない
+        a = card(A, 'hand', 0)
+        cancel_step = reply('select_card', {'type': 'cancel_selection'}, -1, cards=[a], cancelable=True)
+        finish_only = ask('select_card', FINISH, cards=[(A, 'hand', 0)])
+        result, _ = self.play(route([cancel_step, END]), finish_only, ask('select_idlecmd', END_PHASE), TURN_2)
+        self.assertEqual(result['status'], 'diverged')
+        # finish_selection の省略は直前の select_cards と同じ回答者（player）のときだけ
+        pick_step = select([a], [a], prompt='select_unselect')
+        other_finish = reply('select_unselect', {'type': 'finish_selection'}, -1, player=1, cards=[], selected=[a], finishable=True)
+        p1 = ask('select_unselect_card', opt('Select', 'h1', A), cards=[(A, 'hand', 0)])
+        result, _ = self.play(route([pick_step, other_finish, END]), p1, ask('select_idlecmd', END_PHASE), TURN_2)
+        self.assertEqual(result['status'], 'diverged')
+
+    def test_missing_overlay_sequence_and_mismatched_description_are_input_errors(self):
+        bad_xyz = card(A, 'mzone', 0, overlay=True)  # overlay_sequence 欠落
+        bad_data = route([select([bad_xyz], [bad_xyz])])
+        with self.assertRaises(M.InputError):
+            M.load_route(json.dumps(bad_data))
+        bad_act = route([idle('activate', card(A, 'hand', 0, description=16))])
+        bad_act['route']['responses'][0]['action']['card'] = {**bad_act['route']['responses'][0]['action']['card'], 'description': 999}
+        with self.assertRaises(M.InputError):
+            M.load_route(json.dumps(bad_act))
+
+
 if __name__ == '__main__':
     unittest.main()
