@@ -923,10 +923,18 @@ def is_u32(value: Any) -> bool:
 
 
 def load_ledger(folder: Path) -> list:
-    """サイトのカード台帳。[カード番号, 同名扱いの元, 種類, 名前, 実装済みか(0/1)] の配列。"""
     try:
-        rows = json.loads((folder / 'cards.json').read_text(encoding='utf-8'))
-    except (OSError, ValueError, RecursionError) as e:
+        data = (folder / 'cards.json').read_bytes()
+    except OSError as e:
+        raise RouteError(f'エンジンのカード台帳を読めません: {e}') from e
+    return parse_ledger(data)
+
+
+def parse_ledger(data: bytes) -> list:
+    """サイトのカード台帳（cards.json の中身）。[カード番号, 同名扱いの元, 種類, 名前, 実装済みか(0/1)] の配列。"""
+    try:
+        rows = json.loads(data.decode('utf-8'))
+    except (ValueError, RecursionError) as e:
         raise RouteError(f'エンジンのカード台帳を読めません: {e}') from e
     if not isinstance(rows, list) or not rows:
         raise RouteError('エンジンのカード台帳が、空でない配列ではありません')

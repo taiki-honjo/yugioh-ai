@@ -178,13 +178,14 @@ const left = () => (input.timeout_ms - elapsed()) / 1000;
 const out = { status: 'timeout', reason: 'time', proven: false, routes: [], nodes: 0, iterations: 0, plan: 'not_started', passes: [] };
 const passes = COMBINATIONS.map((combinations) => ({ combinations, run: 0, done: false, why: null, nodes: 0, seconds: 0, steps: null }));
 const overLimit = () => {
-  out.nodes = passes.reduce((sum, p) => sum + p.nodes, 0);
   if (input.max_nodes && out.nodes >= input.max_nodes) return 'max_nodes';
   return input.max_iterations && out.iterations >= input.max_iterations ? 'max_iterations' : null;
 };
 
-/** 1 段目に 4 割、残りを 2 段目に使って探す（サイトと同じ）。結論が出たら true。 */
-function search(engine, seconds) {
+/** 1 段目に 4 割、残りを 2 段目に使って探す（サイトと同じ）。結論が出たら true。last は、この後に筋書き作りが残っていないこと。
+ *
+ * 1 回の呼び出しで同時に成り立ったときの優先順位: 到達（found）＞ 探索の完了（exhausted。last なら capped なども）＞ ノード数・反復の上限 ＞ 時間。 */
+function search(engine, seconds, last) {
   memoryCap = SEARCH_MEMORY_MB;
   const end = Math.min(elapsed() / 1000 + seconds, input.timeout_ms / 1000);
   const first = elapsed() / 1000 + (passes[1].done ? 1 : 0.4) * seconds;
@@ -192,8 +193,6 @@ function search(engine, seconds) {
     while (!pass.done) {
       const rest = Math.min(end, i === 0 ? first : end) - elapsed() / 1000;
       if (rest <= 0.01) break;
-      const limit = overLimit();
-      if (limit) { out.reason = limit; return true; }
       pass.run ||= beginSearch(engine, pass.combinations);
       if (pass.steps) { guide(engine, pass.run, pass.steps); pass.steps = null; }
       const before = performance.now();
@@ -201,6 +200,7 @@ function search(engine, seconds) {
       pass.seconds += (performance.now() - before) / 1000;
       out.iterations += 1;
       pass.nodes = Number(stats.nodes ?? 0);
+      out.nodes = passes.reduce((sum, p) => sum + p.nodes, 0);
       if (Number(stats.goal_nodes ?? 0) > 0) {
         out.status = 'found';
         out.reason = null;
@@ -218,6 +218,9 @@ function search(engine, seconds) {
         pass.done = true;
         pass.why = unsupported ? 'unsupported' : stats.stopped === 'complete' ? 'capped' : String(stats.stopped);
       }
+      if (last && passes.every((p) => p.done)) return false;
+      const limit = overLimit();
+      if (limit) { out.reason = limit; return true; }
     }
   }
   return false;
@@ -252,17 +255,16 @@ async function makePlan(seconds) {
 try {
   const engine = await Engine.create();
   const total = input.timeout_ms / 1000;
-  let finished = search(engine, total * FIRST_SHARE);
+  let finished = search(engine, total * FIRST_SHARE, false);
   if (!finished && left() > 0.05) {
     const steps = await makePlan(Math.min(left(), total * PLAN_SHARE));
     if (steps?.length) for (const pass of passes) { pass.steps = steps; pass.done = false; }
-    finished = search(engine, left());
+    finished = search(engine, left(), true);
   }
   if (!finished && passes.every((p) => p.done)) Object.assign(out, { status: 'not_found', reason: passes[1].why });
 } catch (e) {
   Object.assign(out, { status: 'error', reason: null, routes: [], error: String(e?.message ?? e).slice(0, 2000) });
 }
-overLimit();
 out.elapsed_ms = Math.round(elapsed());
 out.passes = passes.filter((p) => p.run).map(({ combinations, nodes, seconds, done, why }) => ({ combinations, nodes, seconds: Number(seconds.toFixed(3)), done, why }));
 const text = JSON.stringify(out);
