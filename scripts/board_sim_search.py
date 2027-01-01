@@ -100,7 +100,7 @@ def load_source(source: str) -> tuple[dict, list[Question]]:
     if '?' in source or '://' in source or source.startswith('d=') or not os.path.lexists(source):
         M.need(not source.endswith(('.jsonl', '.json')), source[-200:], 'ファイルがありません')
         share = {**D.decode_share(source), 'route': None}  # 手順入りの URL なら、手順を捨てて探し直す
-        return {'kind': 'url', 'sha256': F.sha(share)}, [Question('url', {}, share, D.share_url(share), [])]
+        return {'kind': 'url', 'sha256': F.sha(share)}, [Question('url', {}, share, None, [])]
     data = T.read_input(Path(source))
     questions, seen = [], set()
     for n, line in enumerate(data.splitlines(), 1):
@@ -508,11 +508,12 @@ def search_all(out: Output, questions: list[Question], journal: Journal, ctx: Co
             check_found(out, q, journal.pending[q.id], ctx)
             journal.append({**journal.pending[q.id], 'type': 'result'})
 
-    if retry and not journal.round and any(q.id not in journal.results or journal.results[q.id]['status'] in retry for q in questions):
+    has_retry = retry and not journal.round and any(q.id not in journal.results or journal.results[q.id]['status'] in retry for q in questions)
+    if has_retry or any(q.id not in journal.results or (journal.results[q.id]['status'] in retry and q.id not in journal.fresh) for q in questions):
+        out.remove('summary.json', 'found.jsonl')  # 途中で止まったときに、古い集計を完了と取り違えないようにする（retry を書く前に消す）
+    if has_retry:
         journal.append({'type': 'retry', 'statuses': retry, 'budget': ctx.budget})
     todo = [q for q in questions if q.id not in journal.results or (journal.results[q.id]['status'] in retry and q.id not in journal.fresh)]
-    if todo:  # 途中で止まったときに、古い集計を完了と取り違えないようにする
-        out.remove('summary.json', 'found.jsonl')
     searched = 0
     for n, q in enumerate(todo):
         base = {'type': 'result', 'schema': ROW_SCHEMA, 'id': q.id, **q.info, 'question_url': q.url, 'budget': ctx.budget}
@@ -601,6 +602,8 @@ def run_search(args: argparse.Namespace) -> int:
     given = {k: getattr(args, k) for k in DEFAULT_BUDGET if getattr(args, k) is not None}
     cdb = D.find_cdb(args.cdb)
     cards, cdb_sha256 = load_cards(cdb, D.parse_ledger(blobs['cards.json']))  # 照合したバイト列を使い、共有キャッシュから読み直さない
+    if source['kind'] == 'url':
+        questions = [questions[0]._replace(url=D.share_url(questions[0].share, cards.canonical))]
     ctx = Context(folder, version, cards, {**DEFAULT_BUDGET, **given})
 
     if args.out is None:

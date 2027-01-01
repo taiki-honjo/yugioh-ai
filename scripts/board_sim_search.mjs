@@ -182,10 +182,10 @@ const overLimit = () => {
   return input.max_iterations && out.iterations >= input.max_iterations ? 'max_iterations' : null;
 };
 
-/** 1 段目に 4 割、残りを 2 段目に使って探す（サイトと同じ）。結論が出たら true。last は、この後に筋書き作りが残っていないこと。
+/** 1 段目に 4 割、残りを 2 段目に使って探す（サイトと同じ）。結論が出たら true。
  *
- * 1 回の呼び出しで同時に成り立ったときの優先順位: 到達（found）＞ 探索の完了（exhausted。last なら capped なども）＞ ノード数・反復の上限 ＞ 時間。 */
-function search(engine, seconds, last) {
+ * 1 回の呼び出しで同時に成り立ったときの優先順位: 到達（found）＞ 探索の完了（exhausted・全段終了の capped など）＞ ノード数・反復の上限 ＞ 時間。 */
+function search(engine, seconds) {
   memoryCap = SEARCH_MEMORY_MB;
   const end = Math.min(elapsed() / 1000 + seconds, input.timeout_ms / 1000);
   const first = elapsed() / 1000 + (passes[1].done ? 1 : 0.4) * seconds;
@@ -218,7 +218,7 @@ function search(engine, seconds, last) {
         pass.done = true;
         pass.why = unsupported ? 'unsupported' : stats.stopped === 'complete' ? 'capped' : String(stats.stopped);
       }
-      if (last && passes.every((p) => p.done)) return false;
+      if (passes.every((p) => p.done)) return false;
       const limit = overLimit();
       if (limit) { out.reason = limit; return true; }
     }
@@ -255,11 +255,11 @@ async function makePlan(seconds) {
 try {
   const engine = await Engine.create();
   const total = input.timeout_ms / 1000;
-  let finished = search(engine, total * FIRST_SHARE, false);
-  if (!finished && left() > 0.05) {
+  let finished = search(engine, total * FIRST_SHARE);
+  if (!finished && !overLimit() && left() > 0.05) {
     const steps = await makePlan(Math.min(left(), total * PLAN_SHARE));
     if (steps?.length) for (const pass of passes) { pass.steps = steps; pass.done = false; }
-    finished = search(engine, left(), true);
+    finished = search(engine, left());
   }
   if (!finished && passes.every((p) => p.done)) Object.assign(out, { status: 'not_found', reason: passes[1].why });
 } catch (e) {

@@ -117,6 +117,19 @@ class SingleTest(Base):
         self.assertEqual(call['input']['monsters'], sorted({c for c in PROBLEM['goal']['field'] if cards.types[c] & 1}))
         self.assertEqual((call['timeout'], call['limits']), (60 + S.GRACE, (S.MAX_STDOUT, D.MAX_STDERR)))
 
+    def test_alt_art_in_single_url_goal(self):
+        target = PROBLEM['goal']['field'][0]
+        alt = target + 1
+        ledger = [*DT.LEDGER, [alt, target, 0x4000021, '別イラスト', 1]]
+        alt_field = [alt, *PROBLEM['goal']['field'][1:]]
+        alt_problem = {**PROBLEM, 'goal': {**PROBLEM['goal'], 'field': alt_field}}
+        alt_url = D.share_url(alt_problem, lambda c: target if c == alt else c)
+        with mock.patch.object(D, 'parse_ledger', return_value=ledger):
+            code, out = self.run_cli(alt_url)
+        got = json.loads(out)
+        self.assertEqual((code, got['status'], got['question_url']), (0, 'found', alt_url))
+        self.assertEqual(D.decode_share(got['url'])['goal']['field'], alt_field)
+
     def test_other_outcomes(self):
         for answer, want in (
                 (result('not_found', proven=True, reason='exhausted'), ('not_found', 'exhausted', True)),
@@ -513,6 +526,24 @@ class BatchTest(Base):
         self.assertEqual(sorted(p.name for p in (moved / 'routes').iterdir()), ['a.json', 'b.json'])
         self.assertTrue((moved / 'summary.json').is_file())
 
+    def test_retry_removes_stale_summary_before_recording_retry(self):
+        self.answers = [result('timeout', reason='time')]
+        self.assertEqual(self.batch(rows=[question('a')]), 0)
+        self.assertTrue((self.out / 'summary.json').is_file() and (self.out / 'found.jsonl').is_file())
+        append = S.Journal.append
+
+        def stop_after_retry(journal, row):
+            append(journal, row)
+            if row['type'] == 'retry':
+                raise KeyboardInterrupt
+        with mock.patch.object(S.Journal, 'append', stop_after_retry):
+            self.assertEqual(self.batch('--resume', '--retry-timeouts', '--timeout', 90), 130)
+        self.assertFalse((self.out / 'summary.json').exists())
+        self.assertFalse((self.out / 'found.jsonl').exists())
+        self.answers = [result()]
+        self.assertEqual(self.batch('--resume'), 0)
+        self.assertEqual(self.summary()['total']['found'], 1)
+
     def test_routes_are_synced_before_the_result(self):
         events, fsync, append = [], os.fsync, S.Journal.append
 
@@ -741,6 +772,10 @@ class DriverTest(unittest.TestCase):
         self.check(self.drive({'stats': 'stopped=time nodes=10', **late}, **limits), 'timeout', 'max_nodes')
         self.check(self.drive({'stats': 'stopped=time nodes=9', **late}, **limits), 'timeout', 'max_iterations')
         self.check(self.drive({'stats': 'stopped=time nodes=9', **late}, timeout_ms=600, max_nodes=10), 'timeout', 'time')
+        # 筋書き作成前に両段が capped で終わり、同時に時間・ノード・反復上限にも達した場合は、上限より「探索の完了（capped）」を採る
+        capped1 = {'stats': 'stopped=complete selections_capped=1 nodes=5', 'wait': 0}
+        capped2 = {'stats': 'stopped=complete selections_capped=1 nodes=5', 'wait': 650}
+        self.check(self.drive(capped1, capped2, timeout_ms=600, max_nodes=10, max_iterations=2), 'not_found', 'capped', nodes=10, iterations=2)
         # 筋書きの後で、残った段も調べ終えたなら、上限より「探索の完了」を採る
         done = {'stats': 'stopped=memory nodes=5', 'wait': 0}
         self.check(self.drive(done, done, done, done, planner={'code': 0, 'steps': [1]}, max_iterations=4), 'not_found', 'memory', iterations=4)
