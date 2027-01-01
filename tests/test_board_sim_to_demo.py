@@ -3,6 +3,8 @@
 標準ライブラリだけで動く。アリーナと学習用のエンジンは、問い合わせの列を書いた偽物に置き換える。書き出した手本は、本物の
 scripts/verify の読み込みと再生の照合（replay.replay）にかける。"""
 import contextlib
+import ctypes
+import errno
 import io
 import json
 import os
@@ -508,6 +510,25 @@ class Export(unittest.TestCase):
                     self.assertFalse(out.is_dir() and list(out.iterdir()) or out.is_file() and out.read_text())
                     with self.assertRaisesRegex(M.InputError, '既にある'):
                         T.output_path(out)
+
+    def test_rename_noreplace_with_folders_and_fallback(self):
+        def unsupported(*_):
+            ctypes.set_errno(errno.EINVAL)
+            return -1
+        for libc in (None, mock.Mock(renameat2=unsupported), mock.Mock(spec=[])):  # 本物、ファイルシステムが未対応、libc に無い
+            with self.subTest(libc=libc), tempfile.TemporaryDirectory() as d, mock.patch.object(T.ctypes, 'CDLL', return_value=libc) if libc else contextlib.nullcontext():
+                fds = []
+                for name in ('a', 'b'):
+                    Path(d, name).mkdir()
+                    fds.append(os.open(Path(d, name), os.O_RDONLY))
+                    self.addCleanup(os.close, fds[-1])
+                Path(d, 'a/x').write_text('new')
+                T.rename_noreplace('x', 'y', src_dir_fd=fds[0], dst_dir_fd=fds[1])
+                self.assertEqual((os.listdir(fds[0]), Path(d, 'b/y').read_text()), ([], 'new'))
+                Path(d, 'a/x').write_text('newer')
+                with self.assertRaises(FileExistsError):
+                    T.rename_noreplace('x', 'y', src_dir_fd=fds[0], dst_dir_fd=fds[1])
+                self.assertEqual((Path(d, 'a/x').read_text(), Path(d, 'b/y').read_text()), ('newer', 'new'))
 
     def test_half_written_line_is_not_left(self):
         with tempfile.TemporaryDirectory() as d:

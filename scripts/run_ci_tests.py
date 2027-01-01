@@ -4,6 +4,7 @@
   python3 scripts/run_ci_tests.py [--fail-on-skip] [--list] [test_mem_trace ...]
 
 対象は、GPU・JAX・numpy・デュエルエンジン・Docker デーモン・systemd・未追跡の experiments/ がない通常の clone で通るものだけ。
+Node.js は要る（test_board_sim_search が探索スクリプトを偽エンジンで動かす。GitHub の ubuntu-latest には入っている）。
 tests/test_*.py を増やしたら、SUITE か NOT_IN_CI に登録する（tests/test_run_ci_tests.py が登録漏れを見つける）。
 --fail-on-skip は、環境の不足でテストが黙って飛ばされて CI が空洞化するのを防ぐ。
 """
@@ -29,6 +30,7 @@ SUITE: dict[str, dict[str, str]] = {
     'test_board_sim_collect_failures': {},
     'test_board_sim_decode': {},
     'test_board_sim_reproduce': {},
+    'test_board_sim_search': {},
     'test_board_sim_to_demo': {},
     'test_ckpt_verify_pack': {'Verify': JAX},
     'test_disruption_audit': {'RealDataTest': '未追跡のカード DB と対局記録が必要'},

@@ -35,6 +35,7 @@ import secrets
 import shutil
 import signal
 import sqlite3
+import stat
 import struct
 import sys
 from typing import Any, Callable, NamedTuple, Optional
@@ -709,14 +710,31 @@ def verified(root: Path, deck: str, V: Any, policy_dir: Optional[Path] = None) -
     return {'exit_code': code, 'items': status, 'counts': {k: checks[k]['counts'] for k in VERIFY_ITEMS}}
 
 
-def publish(tmp: Path, out: Path) -> None:
-    """tmp を out へ、上書きせずに移す。os.rename は空のフォルダや既存のファイルを置き換えるので、確認と移動を 1 回で行う renameat2 を使う。"""
+def rename_noreplace(src: Any, dst: Any, *, src_dir_fd: Optional[int] = None, dst_dir_fd: Optional[int] = None) -> None:
+    """src を dst へ、上書きせずに移す。dst があれば FileExistsError。dir_fd の意味は os.rename と同じ。
+
+    os.rename は空のフォルダや既存のファイルを置き換えるので、確認と移動を 1 回で行う renameat2 を使う。使えない環境では、ファイルだけ link + unlink で移す。"""
     at_cwd, noreplace = -100, 1
-    if ctypes.CDLL(None, use_errno=True).renameat2(at_cwd, os.fsencode(tmp), at_cwd, os.fsencode(out), noreplace):
-        code = ctypes.get_errno()
-        if code == errno.EEXIST:
-            raise M.InputError(f'{out}: 出力先が途中で作られました')
-        raise OSError(code, os.strerror(code), str(out))
+    try:
+        call = ctypes.CDLL(None, use_errno=True).renameat2
+    except AttributeError:
+        code = errno.ENOSYS
+    else:
+        failed = call(at_cwd if src_dir_fd is None else src_dir_fd, os.fsencode(src), at_cwd if dst_dir_fd is None else dst_dir_fd, os.fsencode(dst), noreplace)
+        code = ctypes.get_errno() if failed else 0
+    if code in (errno.ENOSYS, errno.EINVAL) and stat.S_ISREG(os.stat(src, dir_fd=src_dir_fd, follow_symlinks=False).st_mode):
+        os.link(src, dst, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd, follow_symlinks=False)
+        os.unlink(src, dir_fd=src_dir_fd)
+    elif code:
+        raise OSError(code, os.strerror(code), str(dst))
+
+
+def publish(tmp: Path, out: Path) -> None:
+    """tmp を out へ、上書きせずに移す。"""
+    try:
+        rename_noreplace(tmp, out)
+    except FileExistsError as e:
+        raise M.InputError(f'{out}: 出力先が途中で作られました') from e
 
 
 @contextlib.contextmanager
