@@ -31,6 +31,41 @@ SAMPLE = (
     'xG-WR-eY5ZbdOcd8-Fo_EsFiuC8fiWC905qBRDDcU16PRLCeMdo0_xxD40Sdcwx7u-zOMdZNPnyO-WDj7XPMR7f8RSJYqlZynmPpOFaITKxxuHuO1epZxznW'
     '9AlA4l5m6ESw36dMBCuYAOQBXT7hDoMow2QGFoZzDGwMjJMYQWxWdiCD6z-QycEAFIEKAsU4YGIghQA'
 )
+# 公開サンプル 6 件の d=（閃刀姫は SAMPLE）
+SAMPLES = {
+    'ドラゴンテイル': (
+        'm8G40cjAyMzQyMhSN9Uwydgi0dB4wR0GjXMMYncDkYmC7t8QgsUyoxBKVJSbnGNatv_XORaRfa_PsaSlmZ5j9s6IgBCsG0t6IQTTHrln55hYpiw4x3BPeT0S'
+        'wdTMbopEsJ4x2oRMzOn8CyEYU6dqnWNa8qb5HOOJn23nGGIf_zrH-GHpvXOMZ59VQgime5mxEIJFW_j7OYagh6vOsRx_mDjvHBOz2jEIwXLg5_RzrFbPOiAE'
+        '08J55edYTFyOnGMw4ZI9x1ijf_ccs0DRh3MswaVu51gmXnt1jmWNw91zLIb7YyZBPAty9ZQpSKbBLZsIDqYJE-4wKDJMZmBhYPw_iZHpP-skRsZJjAxABBRj'
+        'ZQSxmIFoMgMHA1AKyGOfxMgKVs4A5DCCxKE0I0ieHQA'
+    ),
+    '三幻魔': (
+        'TY87SANBEIZn9m5JBDuxEbERQQTBuxAxoI2kEcQXNqYyQjobEUSxFALRJt4ZsJAg2AlBYimiIFioMIKdEMQmxMd1ggoaz9nbFAu7H_P6_2H2seoOucOO66YG'
+        'c85SYiTrJA5r0E_w1HuigSuzdROZxj1hrjRAuGzfkZhJ95DYiiVNBKMuib_rPgNWPntlYvtrTkPalbSJg0KT5EX3ogHoSO0YENOVggEr-MxoyIV8zIBoOo0y'
+        'weTHOMHq8zHB-topwc3GL8Hr_IsGHr2_EV523RLSzzmJznqOxHewSXbyoZ1keaJK8nHqbDc6Yq_UEkWHR1eptWpPsViswZj0UHgI0oc46NBD6QtAboAPNiBX'
+        'VZNATyF_wUWe0zUd8uNinBWIepQ9OBMKVuTGz1ZOHFtRiqxoi3ZI3beUIFTmHEgMY-E_'
+    ),
+    '閃刀姫': SAMPLE,
+    '光と闇の儀式': (
+        'm8G40cjAyMzQyMhSN9Uwydgi0dB4wR0GjXNMZ76sO8c6p_MvlLi4x_0c63nNDCSCMXWq1jmGHInEcwz3lNcjEYz5ExPOsbpXTD7H-vCsDRLBsFvr6zmm-Vkn'
+        'z7EYeXeeYz38iweJYIx3rjjHGMJ85Bzj2WeVEIKp7KsgMsGwMfccY6mDHhLBMveJwzmm9E_eSARj5bI-MDHvHJOj4KpzrFbPOs4xdyXtOseyxuHuOSah0Fnn'
+        'mP5rvz7HuF_q1Dkm60kt5xh8DBYDic9O55g2xIqeY1z8-tU5hpOVf84xFD9YNRHs_imTII4HGTwJ4kuQgyZMuMMgxjqJkWEyAwfDfyCDGchmBOJJjIwgYRag'
+        'OJgBVsLCwAiSYwcA'
+    ),
+    'エルフェンノーツ': (
+        'm8G40cjAyMzQyMhSN9Uwydgi0dB4wR0GjXMMc5YthxJ7rjKeYzhfE4lM3FNej0Qwpk7VOsfUzG6KRDAnFJxCJnpVNM6x6FZkIhPJGy2QCFb5ZzznWOd0_oUS'
+        'F6YXIBHMNwReQYlXVvbnGGZ6KCERjPkLKs6xnjHahEQwd30PmneOIcrh1TnGmDV95xj3S506x3jjSOE5xp9fDc4xtdYkn2NarrzvHDNn445zzB8-Pj3HEpj5'
+        '7RzLvi2m51j5dMPOsdp4LjrH2vPr4kSwt6dMhigFy4FsnAj224QJdxgcGRlZJzEyMExmYGH4f46BkYERyJvMBBZgZWT4D5RkBMkxMpxjYEKVZPw_iZEFqB1I'
+        'AQU4GEDmQFQzgaTARsJlGUEmAaWZwKL_Wf8jGcUANOo_-38A'
+    ),
+    'ヤミー': (
+        'XZA9SwNBEIZ39m5JKkE7LZNCCQTMhYhaWQgRO4UoVppA_oGIhYWgForKkTMQJeAXmEpESaUSBRsVGdBODQqKlY1NtJBwzu6e5rB5d3bmmXdmtwCHVqfVFbOs'
+        'nmg2lol3p2PxrSrrQLP188InrG9o2S-lVEkLPM9fIpyHXlHYThCNeu0N-VSt2Sfm3ug3iuS0g-wkUkNxe5pE9hQ-8Mv6QMgnxtLXsBZxYx2hKC7WtUA2H0E-'
+        'F0j4RJj7_cgmFoo-4SI9rmQTDfe-GeGldwzFKtjIK1cCzUo5gWxw5wNFU3QE4W43jXz2sYxGoX0FeUtqA4338APCNk4inLVd0zKZ45z3FbThWl63y7T21Tz9'
+        'g23bVTbDHGYyyIE8BZ0gdMzApUgWfu_gcG7kgAPdQFaIcFiQeQBXsKusOJMQWXg3zxAZMGnvKgdV_DN3ZV4BFFGF_6P1ikHJkLtuo2yjjYrKUk7m3mR6EgEB'
+        '18tJrjGUFnZpN06hIQFTAsqbXmmoXtlgSuPADw'
+    ),
+}
 LEDGER = [
     (8491308, 0, 67108897, '閃刀姫－ハヤテ', 1),
     (9726840, 0, 65538, '閃刀起動－リンケージ', 1),
@@ -352,6 +387,103 @@ class PromptTest(unittest.TestCase):
         for raw in (b'\x63\0', b'\x0d\x02' + u32(30), b'\x0c\0\x01', b'\x0b\0\x01' + card(1, 3, 0) + b'\0' * 5):
             with self.assertRaises(M.RouteError):
                 M.parse_prompt(raw)
+
+
+class EncodeTest(unittest.TestCase):
+    """decode_share() の逆（encode_share・share_url）。"""
+
+    def make(self, **over):
+        goal = {**dict.fromkeys(M.GROUPS, []), **over.pop('goal', {'field': [ZERO], 'grave': [LINKAGE]})}
+        return {'main': [ROZE, LINKAGE, ROZE, *range(1000, 1037)], 'extra': [ZERO, SHIZUKU], 'hand': [LINKAGE, ROZE, ROZE], 'goal': goal, **over}
+
+    def rejects(self, message, canonical=lambda c: c, **over):
+        with self.assertRaisesRegex(M.ShareError, message):
+            M.encode_share(self.make(**over), canonical)
+
+    def test_public_samples(self):
+        def raw(data):
+            return zlib.decompress(base64.urlsafe_b64decode(data + '=' * (-len(data) % 4)), -15)
+
+        self.assertEqual(len(SAMPLES), 6)
+        for name, data in SAMPLES.items():
+            with self.subTest(name):
+                want = M.decode_share(data)
+                self.assertTrue(want['route'])
+                got = M.encode_share(want)
+                self.assertEqual(M.decode_share(got), want)
+                self.assertEqual(raw(got), raw(data))  # 圧縮する前の中身は、サイトが書いたものと 1 バイトも違わない
+                question = {**want, 'route': None}
+                self.assertEqual(M.decode_share(M.share_url(question)), question)
+
+    def test_without_route(self):
+        want = self.make()
+        got = M.decode_share(M.encode_share(want))
+        self.assertEqual(got, {**want, 'engine_version': M.LATEST_ENGINE, 'memo': '', 'zones': None, 'route': None})  # 並び順と重複もそのまま
+        self.assertIn(M.LATEST_ENGINE, M.ENGINE_SHA256)
+        self.assertEqual(M.LATEST_ENGINE, max(M.ENGINE_SHA256))
+        self.assertTrue(M.share_url(want).startswith('https://yazirusis.com/yugioh_board_sim/index.html?d='))
+
+    def test_zones(self):
+        goal = {'field': [ZERO, LINKAGE], 'hand': [ROZE]}
+        for zones in (None, [5, 7], [0, 12]):
+            self.assertEqual(M.decode_share(M.encode_share(self.make(goal=goal, zones=zones)))['zones'], zones)
+        for bad in ([5], [5, 13], [5, 5], [], '57'):
+            with self.assertRaises(M.ShareError, msg=bad):
+                M.encode_share(self.make(goal=goal, zones=bad))
+
+    def test_route(self):
+        for route in ([0], [65537, -1, [1, 0], [0, 4, 200]]):
+            self.assertEqual(M.decode_share(M.encode_share(self.make(route=route)))['route'], route)
+        for bad in ([True], ['1'], [[256]], 'x'):
+            with self.assertRaises(M.ShareError, msg=bad):
+                M.encode_share(self.make(route=bad))
+
+    def test_deck_size(self):
+        for n in (1, 39, 41, 43, 60):  # 40 枚でなくてもよい
+            main = [ROZE, *range(1000, 999 + n)]
+            share_ = self.make(main=main, hand=[ROZE], goal={'field': [ZERO]})
+            self.assertEqual(M.decode_share(M.encode_share(share_))['main'], main)
+        self.rejects('1〜60 枚', main=[ROZE, LINKAGE, ROZE, *range(1000, 1058)])
+        self.rejects('1〜60 枚', main=[])
+        M.encode_share(self.make(extra=[ZERO, *range(2000, 2014)]))
+        self.rejects('15 枚を超え', extra=[ZERO, *range(2000, 2015)])
+
+    def test_copies(self):
+        self.rejects('同名カードが 3 枚を超え', main=[ROZE] * 4 + [LINKAGE])
+        self.rejects('初手に.*枚数を超える', hand=[LINKAGE, LINKAGE])
+        self.rejects('初手に.*枚数を超える', hand=[ZERO])  # EX のカードは初手に来ない
+        self.rejects('目標盤面に.*枚数を超える', goal={'field': [ZERO], 'grave': [ZERO]})
+        self.rejects('目標盤面に.*枚数を超える', goal={'field': [LEMNIS]})
+        art = {ROZE + 1: ROZE}
+        same = lambda c: art.get(c, c)  # noqa: E731 - イラスト違いは同じカードとして数える
+        M.encode_share(self.make(goal={'field': [ROZE + 1]}), same)
+        self.rejects('枚数を超える', goal={'field': [ROZE + 1]})
+        self.rejects('3 枚を超え', same, main=[ROZE, ROZE, ROZE + 1, ROZE + 1, LINKAGE])
+
+    def test_rejects(self):
+        self.rejects('目標盤面が空', goal={})
+        self.rejects('初手が空', hand=[])
+        for over in ({'hand': [0]}, {'main': [0]}, {'goal': {'field': [0]}}, {'extra': [True]}, {'main': ['1']}, {'main': [1 << 32]}, {'hand': None}):
+            self.rejects('カード番号の配列ではありません', **over)
+        for bad in ('latest', '../20261231-9312ea5b', 5, None):
+            self.rejects('版の書き方', engine_version=bad)
+        self.rejects('項目が違います', zone=[5])
+        with self.assertRaisesRegex(M.ShareError, '項目が違います'):
+            M.encode_share({k: v for k, v in self.make().items() if k != 'hand'})
+        with self.assertRaisesRegex(M.ShareError, '目標盤面の項目'):
+            M.encode_share({**self.make(), 'goal': {'field': [ZERO]}})
+        for memo in ('\ud800', 1.5, None):
+            with self.assertRaises(M.ShareError):
+                M.encode_share(self.make(memo=memo))
+
+    def test_msgpack(self):
+        """長さや値の境目でも、読む側と合う。"""
+        for v in (0, 127, 128, 255, 256, 65535, 65536, (1 << 32) - 1, 1 << 32, -1, -32, -33, -128, -129, -32768, -32769,
+                  '', 'a' * 31, 'a' * 32, 'あ' * 90, 'a' * 65536, [1] * 15, [1] * 16, [[None, 'x']] * 70):
+            self.assertEqual(M.unpack_msgpack(M.pack_msgpack(v)), v)
+        for bad in (True, 1.5, {}, b'x', 1 << 64):
+            with self.assertRaises(M.ShareError, msg=bad):
+                M.pack_msgpack(bad)
 
 
 class CardsTest(unittest.TestCase):
