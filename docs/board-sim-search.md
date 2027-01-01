@@ -50,6 +50,7 @@ WORK=$W PREFIX=bsim CPUS=2 MEM=3500M scripts/docker/probe_container.sh "$PWD/scr
 ```
 
 学習用デッキは、問題を作ったデッキと同じ構築にする。
+同じ初手から手順が何本も見つかったときは、手札誘発への強さを [board-sim-compare-routes.md](board-sim-compare-routes.md) のツールで比べられる。
 
 ## 出力（`--out`）
 

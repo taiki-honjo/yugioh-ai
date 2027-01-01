@@ -226,10 +226,11 @@ def solve(share: dict, ctx: Context) -> tuple[dict, Optional[dict]]:
 
 @contextlib.contextmanager
 def opened_folder(path: Path) -> Iterator[int]:
-    """フォルダの FD。根から 1 段ずつ開き、途中にシンボリックリンクがあれば断る（出力が、書かれた場所の外に及ばないようにする）。"""
-    fd = os.open('/', os.O_PATH | os.O_DIRECTORY)
+    """フォルダの FD。根から 1 段ずつ開き、途中にシンボリックリンクや .. があれば断る（出力が、書かれた場所の外に及ばないようにする）。"""
+    parts = [p for p in path.parts[1:] if p != '.']
+    M.need('..' not in parts, str(path), 'パスに .. は使えません')
+    fd = os.open('/', (os.O_PATH if parts else os.O_RDONLY) | os.O_DIRECTORY)
     try:
-        parts = path.parts[1:]
         for n, part in enumerate(parts, 1):
             flags = os.O_RDONLY if n == len(parts) else os.O_PATH  # 途中のフォルダは、読む権限が無くても通れればよい
             try:
@@ -283,8 +284,10 @@ class Output:
         """一時ファイルに書いて同期してから公開し、フォルダも同期する。replace でなければ、既にあるものを置き換えずに FileExistsError。"""
         at = self.fd if folder is None else folder
         tmp = f'.board-sim-{secrets.token_hex(6)}.tmp'
+        created = False
         try:
             fd = self.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, at)
+            created = True
             try:
                 write_all(fd, data)
                 os.fsync(fd)
@@ -296,8 +299,9 @@ class Output:
                 T.rename_noreplace(tmp, name, src_dir_fd=at, dst_dir_fd=at)
             os.fsync(at)
         finally:
-            with contextlib.suppress(FileNotFoundError):
-                os.unlink(tmp, dir_fd=at)
+            if created:
+                with contextlib.suppress(FileNotFoundError):
+                    os.unlink(tmp, dir_fd=at)
 
     def remove(self, *names: str) -> None:
         for name in names:

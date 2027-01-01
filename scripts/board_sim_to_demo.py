@@ -760,7 +760,7 @@ class PlaySession(M.EngineSession):
 
     def __init__(self, fixture: list, make: dict, decks: Path, root: Path):
         agent = root / M.RUNTIME
-        os.chdir(agent / 'scripts')  # カードスクリプトを ./script/ から読む
+        os.chdir(self.script_parent(agent, decks))  # カードスクリプトを ./script/ から読む
         sys.path[:0] = [str(agent / 'ygoenv')]
         import numpy as np
         import ygoenv
@@ -774,6 +774,10 @@ class PlaySession(M.EngineSession):
         signal.alarm(M.STEP_TIMEOUT)
         self.obs, _ = self.env.reset()
         signal.alarm(0)
+
+    def script_parent(self, agent: Path, work: Path) -> Path:
+        """script/ があるフォルダ。"""
+        return agent / 'scripts'
 
 
 class TrainSession:
