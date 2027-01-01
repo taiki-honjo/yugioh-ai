@@ -3,6 +3,9 @@
 //
 //   node board_sim_replay.mjs <エンジンのフォルダ>  < {"deck":[..],"hand":[..],"extra":[..],"route":[..]}
 //
+// 省略できる "opponent":{"deck":[..],"hand":[..],"extra":[..]} は、相手に持たせるカード（足りない分は不明なカード）。付けたときの route には、
+// 相手への問い合わせの応答も順に入れる（board_sim_interrupt_eval.py 用）。このときは、隔離を確かめる BOARD_SIM_HOST_NET_NS が必須。
+//
 // 呼び出しの手順と構造体の並びは、サイトの search.worker（2026-12-31 版）に合わせている。
 import { readFileSync, readlinkSync } from 'node:fs';
 import { resolve } from 'node:path';
@@ -16,15 +19,20 @@ const MAX_RESPONSES = 1000; // 公開サンプルの最大は 124（board_sim_de
 const MAX_OUTPUT = 15 * 1024 * 1024; // 盤面などの合計。board_sim_decode.py の stdout の上限 16 MiB に、JSON の記号の分を残す
 
 const hostNetNs = process.env.BOARD_SIM_HOST_NET_NS;
-if (hostNetNs) {
+const isNetNs = (v) => /^net:\[[0-9]+\]$/.test(v);
+if (hostNetNs !== undefined) {
   const currentNetNs = readlinkSync('/proc/self/ns/net');
-  if (!/^net:\[[0-9]+\]$/.test(currentNetNs) || currentNetNs === hostNetNs) {
-    throw new Error(`ネットワーク名前空間の隔離を確認できません (${currentNetNs})`);
+  if (!isNetNs(hostNetNs) || !isNetNs(currentNetNs) || currentNetNs === hostNetNs) {
+    throw new Error(`ネットワーク名前空間の隔離を確認できません (${currentNetNs}、ホスト ${hostNetNs})`);
   }
 }
 
 const dir = resolve(process.argv[2]);
 const input = JSON.parse(readFileSync(0, 'utf8'));
+// 隔離なしで動かせるのは（board_sim_decode.py の --allow-unisolated-replay）、妨害の無い普通の再生だけ
+if (hostNetNs === undefined && (input.opponent !== undefined || input.prefix !== undefined)) {
+  throw new Error('ネットワーク名前空間の隔離を確認できません（妨害ありの再生には BOARD_SIM_HOST_NET_NS が必須です）');
+}
 if (!Array.isArray(input.route) || input.route.length > MAX_RESPONSES) throw new Error(`応答が多すぎる（上限 ${MAX_RESPONSES}）`);
 const { default: createEngine } = await import(pathToFileURL(`${dir}/search_engine.mjs`).href);
 const M = await createEngine({ wasmBinary: readFileSync(`${dir}/search_engine.wasm`), print: () => {}, printErr: console.error });
@@ -49,7 +57,12 @@ const defs = M._se_defs_load(defsPtr, defsFile.length, message, 512);
 if (!defs) throw new Error(`defs.bin を読めない: ${M.UTF8ToString(message)}`);
 
 const buffer = M._malloc(BUFFER);
-const piles = [[...input.deck, ...Array(DUMMY_DECK).fill(0)], input.hand, input.extra, Array(55).fill(0), Array(5).fill(0), Array(15).fill(0)]
+const opponent = [['deck', 55], ['hand', 5], ['extra', 15]].map(([name, size]) => {
+  const codes = input.opponent?.[name] ?? [];
+  if (!Array.isArray(codes) || codes.length > size) throw new Error(`相手の ${name} が不正です`);
+  return [...codes, ...Array(size - codes.length).fill(0)];
+});
+const piles = [[...input.deck, ...Array(DUMMY_DECK).fill(0)], input.hand, input.extra, ...opponent]
   .flatMap((codes) => {
     const ptr = M._malloc(Math.max(2, codes.length * 2));
     codes.forEach((code, i) => {
