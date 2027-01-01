@@ -52,12 +52,14 @@ python3 -I scripts/verify/policy_loader.py [<デッキ> ...]
 | `fixture`・`make`・`hist`・`mine`・`board` がある（Map40・Map40B） | 両席の選択番号をそのまま使う |
 | `fixture`・`make`・`board` と、自分の手の独立記録（`mine` か 11 列の `trace`）がある | 自分は独立記録の番号、相手は `opponent_steps` を順番どおり。なければパス |
 | `fixture` 形式で、自分の手の独立記録がない | 検査できない（3）。`labels` は検査対象なので、それで再生しても誤りに気づけない |
+| `seat` が 1（学習側が後攻）で `fixture`・`make`・`hist`・`mine`・`end` がある | 両席の選択番号をそのまま使い、自分の手は全ターン分を照合する。終わりは、終局なら `end` の `win`・`done`、続いていれば相手の 3 ターン目の最初のメインフェイズの選択（`turn_count` 3・`to_play` 0・`phase` 4・`select_idlecmd`）で、その時点の `lp`・`olp`（相手）・`turn`・`field`（両者の `[席, 場所, 位置, カード, 表示形式]`）・`hand` がすべて一致すること。続いている手本の `hist` が、この地点の手前で終わるか、越えていれば不合格（盤面を変えない余分な手も含む）。`result` があれば `end` と照合する（`win` は終局して勝ち、`clear` は続いている。ほかの値は 3） |
 | `branch`・`search` がある（反実仮想） | 再生しない。`<抽出>/validate_report.json` と `<抽出>/frozen/manifest.json` の合格と sha256 を照合する。manifest に `validate_report_sha256` がなければ 3 |
 | 上のどれでもない、手札誘発の手本なのに `opponent_steps` がない | 検査できない（3）。記録し直す |
 
 どの形式でも、独立記録の番号・内容を全手の `labels` と突き合わせる（最後の手も含む）。新しい手本には、自分の手ごとに
 `mine`（`[選択番号, 選択肢の内容 8 項目]`。Map40B の書き出しと同じ形）を `record.json` に残す。後から `labels` を写して作ってはいけない。
 
+項目 3 は先攻 1 ターン目だけの検査なので、後攻の手本は対象外になる（2 ターン目の End は調べない）。
 項目 3 も調べるときは、End を選ぶ直前の手札と魔法・罠ゾーンの空きからも、伏せられるカードを数える。エンジンの選択肢と食い違えば
 `state_differences` に残して注意を出す（合否は選択肢で決める）。
 

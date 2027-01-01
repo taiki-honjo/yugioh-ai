@@ -232,6 +232,9 @@ class FakeSession:
         self.same, self.at = self.same and idx == self.snapshot()['idx'], self.at + 1
         return self.at >= len(self.e.states)
 
+    def winner(self):
+        return self.e.winner
+
     def lua_errors(self):
         return self.e.lua
 
@@ -965,6 +968,111 @@ class TestItem4(Base):
                 self.assertEqual((v['case'], v['step']), (TRAIN[0], t))
                 self.assertIn('選んだ番号がそろわない', v['detail'])
 
+    # ---- 学習側が後攻（seat=1）の手本: 両席の選択番号で再生し、終局か 3 ターン目のメインフェイズ開始時の状態を end と比べる
+    def second(self, over=None, at=3, **end):
+        """先攻の手本を、席を入れ替えた後攻の手本に書き直す。over は終局したときの勝者（None なら at ターン目の開始で終わる）。"""
+        eng = FakeEngine(DEMOS / 'train' / TRAIN[0], final=[])
+        for s in eng.states:
+            s['to_play'] = 1 - s['to_play']
+        eng.winner = over
+        eng.states[-1].update(turn_count=at, message='select_idlecmd', phase=R.MAIN1, lp0=1200, lp1=7000, cards=[
+            dict(controller=c, location=loc, sequence=q, code=code, position=pos)
+            for c, loc, q, code, pos in ((1, R.MZONE, 5, LOLLI, 1), (1, R.SZONE, 0, IMPERM, 2), (0, R.FZONE, 0, CURTAIN, 1), (1, R.HAND, 0, ASH, 2), (0, R.HAND, 0, POT, 2))])
+        if over is not None or end.pop('cut', False):
+            eng.states.pop()  # 最後の手で対局が終わる
+        want = dict(win=over == 1, done=True) if len(eng.states) == len(eng.rec['hist']) else dict(
+            win=False, done=False, lp=7000, olp=1200, turn=3, hand=[ASH],
+            field=[[0, R.FZONE, 0, CURTAIN, 1], [1, R.MZONE, 5, LOLLI, 1], [1, R.SZONE, 0, IMPERM, 2]])
+        rec = {k: v for k, v in eng.rec.items() if k != 'board'} | dict(seat=1, end=want | end)
+        return eng, rec, Z.load(DEMOS / 'train' / TRAIN[0] / 'observations.npz')
+
+    def test_second_seat(self):
+        for name, kw in (('3 ターン目の開始', {}), ('勝ち', dict(over=1)), ('負け', dict(over=0))):
+            with self.subTest(name):
+                eng, rec, a = self.second(**kw)
+                self.assertEqual(R.kind_of(rec), 'second')
+                self.assertEqual(R.replay(eng.open, rec, a), dict(ok=True, step=None, error=None, ends=[]))
+
+    def test_second_seat_end_differs(self):
+        for name, kw, word in (('自分の LP', dict(lp=6900), 'lp 再生 7000'), ('相手の LP', dict(olp=0), 'olp'), ('手札', dict(hand=[]), 'hand'),
+                               ('盤面', dict(field=[[1, R.MZONE, 5, LOLLI, 1]]), 'field'), ('表示形式', dict(field=[
+                                   [0, R.FZONE, 0, CURTAIN, 1], [1, R.MZONE, 5, LOLLI, 4], [1, R.SZONE, 0, IMPERM, 2]]), 'field'),
+                               ('ターン', dict(turn=2), 'turn'), ('知らない項目', dict(memo=1), 'memo'),
+                               ('勝敗', dict(over=1, win=False), 'win'), ('負けを勝ちと記録', dict(over=0, win=True), 'win'),
+                               ('終局していないのに終局', dict(done=True, win=True), 'done'), ('終局したのに続きがある', dict(
+                                   over=1, done=False, win=False, lp=1, olp=1, turn=3, field=[], hand=[]), 'done'),
+                               ('勝敗なしの打ち切り', dict(cut=True), '打ち切られた'), ('2 ターン目の途中で終わる', dict(at=2), '2 ターン目が終わっていない')):
+            with self.subTest(name):
+                eng, rec, a = self.second(**kw)
+                r = R.replay(eng.open, rec, a)
+                self.assertEqual((r['ok'], r['step']), (False, None))
+                self.assertIn(word, r['error'])
+
+    def test_second_seat_boundary(self):
+        """盤面も LP も変わらない余分な選択は、end の比較だけでは見つからない（Codex 再レビュー 2027-01-01、zeroday2nd-Artmage-2019）。"""
+        for name, extra, over in (('相手がバトルへ移る', [5], None), ('相手の手の後に自分の手', [5, 0], None), ('T3 メイン開始後に終局勝ち', [5], 1)):
+            with self.subTest(name):
+                eng, rec, a = self.second()
+                for i in extra:  # 余分な選択の後も、同じ盤面のまま続く
+                    eng.states[-1]['idx'] = i
+                    eng.states[-1]['actions'] = [eng.action(None, x) for x in range(i + 1)]
+                    eng.states.append(dict(eng.states[-1], idx=0, phase=8, message='select_battlecmd'))
+                if over is not None:
+                    eng.states.pop()
+                    eng.winner = over
+                    rec = dict(rec, end=dict(win=over == 1, done=True), result='win')
+                r = R.replay(eng.open, dict(rec, hist=rec['hist'] + extra), a)
+                self.assertEqual((r['ok'], r['step']), (False, None))
+                self.assertIn(f'余分な選択がある（hist の {len(rec["hist"])} 番目から {len(extra)} 手）', r['error'])
+        for name, kw in (('ドローフェイズ', dict(phase=1, message='select_chain')), ('バトルフェイズ', dict(phase=8, message='select_battlecmd')),
+                         ('自分の選択', dict(to_play=1)), ('チェーンの途中', dict(message='select_chain'))):  # 手前で終わる
+            with self.subTest(name):
+                eng, rec, a = self.second()
+                eng.states[-1].update(kw)
+                r = R.replay(eng.open, rec, a)
+                self.assertEqual((r['ok'], r['step']), (False, None))
+                self.assertIn('最初のメインフェイズではない', r['error'])
+
+    def test_second_seat_result(self):
+        for name, over, result, word in (('勝ち', 1, 'win', None), ('続いている', None, 'clear', None), ('続いているのに win', None, 'win', 'result win と'),
+                                         ('勝ったのに clear', 1, 'clear', 'result clear と'), ('負けたのに win', 0, 'win', 'result win と'), ('負けたのに clear', 0, 'clear', 'result clear と')):
+            with self.subTest(name):
+                eng, rec, a = self.second(over=over)
+                r = R.replay(eng.open, dict(rec, result=result), a)
+                self.assertEqual((r['ok'], r['step']), (word is None, None))
+                self.assertIn(word or '', r['error'] or '')
+        for result in ('lose', None, 1, ['win']):
+            with self.subTest(result), self.assertRaisesRegex(R.Unsupported, 'result'):
+                eng, rec, a = self.second()
+                R.replay(eng.open, dict(rec, result=result), a)
+
+    def test_second_seat_moves_differ(self):
+        eng, rec, a = self.second()
+        mine = [j for j, s in enumerate(eng.states) if s['n'] is not None]
+        other = [j for j, s in enumerate(eng.states[:-1]) if s['n'] is None]
+        j, n = mine[3], 3
+        hist = lambda j, i: dict(rec, hist=[*rec['hist'][:j], i, *rec['hist'][j + 1:]])
+        bad_sig = [list(x) for x in rec['mine']]
+        bad_sig[n][1] = [*bad_sig[n][1][:1], POT, *bad_sig[n][1][2:]]
+        for name, r, step, word in (('自分の hist', hist(j, rec['hist'][j] + 1), n, '選んだ番号がそろわない'), ('mine の中身', dict(rec, mine=bad_sig), n, '選択肢の中身が記録と違う'),
+                                    ('hist が短い', dict(rec, hist=rec['hist'][:-1]), None, ''), ('mine が短い', dict(rec, mine=rec['mine'][:-1]), None, ''),
+                                    ('相手の hist', hist(other[0], 999), eng.states[other[0] + 1]['n'], '相手側の選択')):
+            with self.subTest(name):
+                got = R.replay(self.second()[0].open, r, a)
+                self.assertFalse(got['ok'])
+                self.assertIn(word, got['error'])
+                if step is not None:
+                    self.assertEqual(got['step'], step)
+        eng.states = eng.states[:5]  # 記録の途中で対局が終わる
+        self.assertIn('で対局が終わった', R.replay(eng.open, rec, a)['error'])
+
+    def test_second_seat_missing_information(self):
+        for name, kw in (('end なし', dict(end=None)), ('done なし', dict(end=dict(win=True))), ('終局していないのに盤面なし', dict(end=dict(win=False, done=False))),
+                         ('hist なし', dict(hist=None)), ('mine なし', dict(mine=None)), ('seat 2', dict(seat=2)), ('seat true', dict(seat=True)), ('make なし', dict(make=None))):
+            with self.subTest(name), self.assertRaises(R.Unsupported):
+                eng, rec, a = self.second()
+                R.replay(eng.open, rec | kw, a)
+
     def test_labels_only_is_uncheckable(self):
         """独立した記録がない fixture 形式は、書き換えの有無によらず検査できない。形の足りない記録も同じ。"""
         rec = json.loads((self.d / 'record.json').read_text())
@@ -1183,13 +1291,15 @@ for t in tasks:
 
 
 REAL_WORK = REPO / 'experiments/verify-item4-20261225'
+SECOND = REPO / 'experiments/sb-zeroday-20270101/demos_2nd_v4'
 
 
 @unittest.skipUnless(READY and os.environ.get('ARTMAGE_PRIVATE_RUNTIME'), '学習用コンテナの中だけ（本物のエンジンが要る）')
 class TestRealEngine(unittest.TestCase):
     """本物のエンジンで、手本を 1 か所ずつ壊して再生する。"""
     FORMATS = {'hist': (DEMOS, TRAIN[0], {}), 'mine': (DEMOS, TRAIN[0], dict(hist=None)),
-               'trace': (REPO / 'experiments/curtain-yummy-ai-20261216/CurtainYummyMap/demos', None, {})}
+               'trace': (REPO / 'experiments/curtain-yummy-ai-20261216/CurtainYummyMap/demos', None, {}),
+               'second': (SECOND, None, {}), 'second-clear': (SECOND, 'zeroday2nd-Artmage-2019', {})}  # 学習側が後攻（2 ターン目に勝つ／3 ターン目の開始まで）
     LABELS_ONLY = (REPO / 'experiments/auto-demo-20261215/elfnotes/openings-v1/base', None, {})  # 自分の手の独立した記録がない
 
     def setUp(self):
@@ -1203,7 +1313,7 @@ class TestRealEngine(unittest.TestCase):
         rec = {**base, **rec}
         case = case or next(r['case_id'] for r in json.loads((root / 'train-index.json').read_text()) if r['ok'])
         d = self.d / str(len(self.tasks))
-        shutil.copytree(root / 'train' / case, d)
+        shutil.copytree(next(p for s in ('train', 'validation') if (p := root / s / case).is_dir()), d)
         if change:
             e = Edit(d)
             change(e)
@@ -1217,6 +1327,14 @@ class TestRealEngine(unittest.TestCase):
         self.tasks.append(dict(i=i, path=str(d), sha=[P.file_sha(d / 'observations.npz'), P.file_sha(d / 'record.json')]))
 
     def test_broken_demos(self):
+        self.broken('hist', 'mine', 'trace', 'labels だけ')
+
+    @unittest.skipUnless((SECOND / 'train-index.json').is_file(), '後攻の手本がない')
+    def test_broken_second_seat(self):
+        """ENGINE_DECKS は experiments/sb-zeroday-20270101/second/engine-decks（手本と同じデッキ）で動かす。"""
+        self.broken('second', 'second-clear')
+
+    def broken(self, *kinds):
         def other_label(e):
             for t, label in enumerate(e.labels):
                 i = next((i for i in range(128) if i != label and e.option(t, i)[V.A_MSG] == e.option(t, label)[V.A_MSG]), None)
@@ -1234,21 +1352,33 @@ class TestRealEngine(unittest.TestCase):
             def change(e):
                 e.a[k][2][3 * (len(e.a[k][2]) // len(e.labels)) + 1] ^= 1
             return change
-        for kind in self.FORMATS:
+        for kind in [k for k in kinds if k in self.FORMATS]:
             self.add('そのまま', 'ok', kind)
             self.add('labels を 1 手変える', 'fail', kind, other_label)
             self.add('最後の labels だけ変える', 'fail', kind, last_label)
             for k in R.OBS:
                 self.add(f'{k} を 1 バイト変える', 'fail', kind, byte(k))
-            self.add('board だけ変える', 'fail', kind, board=lambda r: [*r['board'][:-1], POT if type(r['board'][0]) is int else CARDS.name(POT)])
+            if kind.startswith('second'):
+                self.add('勝敗だけ変える', 'fail', kind, end=lambda r: dict(r['end'], win=not r['end']['win']))
+                self.add('終局の記録を消す', 'uncheckable', kind, end=None)
+                self.add('両席の選択番号の先頭を変える', 'fail', kind, hist=lambda r: [r['hist'][0] + 1, *r['hist'][1:]])
+                self.add('result だけ変える', 'fail', kind, result=lambda r: {'win': 'clear', 'clear': 'win'}[r['result']])
+                self.add('知らない result', 'uncheckable', kind, result='draw')
+                self.add('最後の選択を消す', 'fail', kind, hist=lambda r: r['hist'][:-1])
+                for i in (0, 5):  # Artmage-2019 の 5 は、相手がバトルフェイズへ移る選択（盤面も LP も変わらない）
+                    self.add(f'hist の末尾に余分な選択 {i} を足す', 'fail', kind, hist=lambda r, i=i: [*r['hist'], i])
+            else:
+                self.add('board だけ変える', 'fail', kind, board=lambda r: [*r['board'][:-1], POT if type(r['board'][0]) is int else CARDS.name(POT)])
             self.add('シードだけ変える', 'fail', kind, seed=lambda r: r['make']['seed'] + 1)
-            self.add('fixture の山札の 1 枚を変える', 'fail', kind, fixture=lambda r: [[POT, *x[1:]] if j == max(
-                j for j, y in enumerate(r['fixture']) if y[1] == 0 and y[3] == 1) else x for j, x in enumerate(r['fixture'])])
+            place, loc = ('手札', R.HAND) if kind == 'second-clear' else ('山札', 1)  # Artmage-2019 では、山札の最後の 1 枚は引かず見えもしないので、観測に出ない
+            self.add(f'fixture の自分の{place}の 1 枚を変える', 'fail', kind, fixture=lambda r, loc=loc: [[POT, *x[1:]] if j == max(
+                j for j, y in enumerate(r['fixture']) if y[1] == (r.get('seat') or 0) and y[3] == loc) else x for j, x in enumerate(r['fixture'])])
             self.add('fixture を消す', 'uncheckable', kind, fixture=None)
             self.add('デッキがない', 'uncheckable', kind, make=lambda r: dict(r['make'], deck2='NoSuchDeck'))
             self.add('最後にもう一度そのまま', 'ok', kind)
-        self.add('そのまま', 'uncheckable', 'labels だけ')
-        self.add('最後の labels だけ変える', 'uncheckable', 'labels だけ', last_label)
+        if 'labels だけ' in kinds:
+            self.add('そのまま', 'uncheckable', 'labels だけ')
+            self.add('最後の labels だけ変える', 'uncheckable', 'labels だけ', last_label)
         got = R.run_workers(self.tasks, REPO / V.ELF_CODE, G.engine_sha() | G.observation_sha(), 2)
         for i, (name, want) in self.want.items():
             with self.subTest(name):

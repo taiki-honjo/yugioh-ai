@@ -1,6 +1,6 @@
 """項目 4: 手本を再生すると同じ結果になる（docs/guard-and-verify-design-2026-12-25.md の 2.3）。verify.py から使う。
 
-  kind_of(rec)      record.json の形式を見分ける
+  kind_of(rec)      record.json の形式を見分ける（先攻は 1 ターン目の終わり、後攻は終局か、相手の 3 ターン目の最初のメインフェイズまで）
   check_cf(...)     反実仮想（対局の途中を切り出した手本）。再生はせず、専用の検査の報告とファイルの sha256 を照合する
   replay(sess, ...) 1 本の再生と照合。エンジンの口（Session）だけを使うので、テストでは偽のエンジンでも動く
   run_workers(...)  別プロセス（replay.py --worker）で再生する。エンジンが落ちても、その 1 本だけが「検査できない」になる
@@ -35,8 +35,10 @@ P, Z, G = sibling('policy_loader'), sibling('npz'), sibling('gate')
 
 OBS = ('cards_', 'global_', 'actions_', 'h_actions_')
 ACTION_COLS, A_MSG = 12, 3
-HAND, MZONE, SZONE = 2, 4, 8
+HAND, MZONE, SZONE, FZONE = 2, 4, 8, 256
 LIMIT = 4000  # 1 本の手数（両席の合計）の上限
+MAIN1 = 4  # snapshot の phase: メインフェイズ 1
+RESULTS = {'win': dict(done=True, win=True), 'clear': dict(done=False, win=False)}  # 後攻の手本の result と、end の対応
 
 
 class Unsupported(Exception):
@@ -51,19 +53,23 @@ class Mismatch(Exception):
         self.step = step
 
 
+class Over(Mismatch):
+    """対局が終わった。先攻の手本では不一致、後攻の手本では最後の手なら正常。"""
+
+
 # ------------------------------------------------------------------ 形式
 def kind_of(rec):
-    """'hist'・'fixture'・'cf' のどれか。再生できない形式なら Unsupported。"""
+    """'hist'・'fixture'・'second'（学習側が後攻）・'cf' のどれか。再生できない形式なら Unsupported。"""
     if isinstance(rec.get('branch'), dict) and isinstance(rec.get('search'), dict):
         return 'cf'
     if not (isinstance(rec.get('fixture'), list) and isinstance(rec.get('make'), dict)):
         raise Unsupported('再生情報（fixture・make）が record.json にない。新しい学習に使うなら記録し直す')
     if 'seed' not in rec['make']:
         raise Unsupported('make に seed がない')
+    if rec.get('seat') not in (None, 0):
+        return _second(rec)
     if not isinstance(rec.get('board'), list):
         raise Unsupported('照合する盤面（board）が record.json にない')
-    if rec.get('seat') not in (None, 0):
-        raise Unsupported('学習側が後攻の記録には対応していない')
     if isinstance(rec.get('hist'), list) and isinstance(rec.get('mine'), list):
         return 'hist'
     if (rec.get('handtrap') or rec.get('ht_kind')) and not isinstance(rec.get('opponent_steps'), list):
@@ -71,6 +77,22 @@ def kind_of(rec):
     if own_steps(rec) is None:
         raise Unsupported('自分の手の独立した記録（mine か trace）が record.json にない。labels だけでは、最後の手などの書き換えに気づけない。記録し直す')
     return 'fixture'
+
+
+def _second(rec):
+    """学習側が後攻（seat=1）の記録。両席の選択番号（hist）と、終局か 3 ターン目のメインフェイズ開始時の状態（end）が要る。"""
+    if type(rec['seat']) is not int or rec['seat'] != 1:
+        raise Unsupported(f"seat {rec['seat']!r} は未対応（0 か 1）")
+    if not (isinstance(rec.get('hist'), list) and isinstance(rec.get('mine'), list)):
+        raise Unsupported('後攻の記録には、両席の選択番号（hist）と自分の手の記録（mine）が要る')
+    end = rec.get('end')
+    if not isinstance(end, dict) or type(end.get('done')) is not bool or type(end.get('win')) is not bool:
+        raise Unsupported('後攻の記録には、終了時の状態（end の done・win）が要る')
+    if not end['done'] and not ({'lp', 'olp', 'turn', 'field', 'hand'} <= set(end) and isinstance(end['field'], list) and isinstance(end['hand'], list)):
+        raise Unsupported('終局していない後攻の記録には、end に lp・olp・turn・field・hand が要る')
+    if 'result' in rec and rec['result'] not in [*RESULTS]:
+        raise Unsupported(f"後攻の記録の result {rec['result']!r} は未対応（{'・'.join(RESULTS)} のどれか。なくてもよい）")
+    return 'second'
 
 
 def own_steps(rec):
@@ -157,7 +179,7 @@ class Line:
         if not 0 <= idx < len(s['actions']):
             raise Mismatch(who, f"選択肢 {idx} がない（{len(s['actions'])} 個。{s['message']}）")
         if self.sess.step(idx):
-            raise Mismatch(who, '対局が途中で終わった')
+            raise Over(who, '対局が途中で終わった')
 
     def own(self, s, idx=None):
         """自分の手。進めるのは labels ではなく、別に記録した番号。idx は hist の番号（fixture 形式では None）。"""
@@ -186,11 +208,11 @@ class Line:
             raise Mismatch(n, f"選んだ番号がそろわない: labels {label}、記録した手 {want_idx}{'' if idx is None else f'、hist {idx}'}")
         if view(s, a) != want:
             raise Mismatch(n, f'選択肢の中身が記録と違う: {view(s, a)}、記録は {want}')
-        if a['phase'] == 'End' and s['turn_count'] == 1:  # 項目 3 の補助確認
+        if a['phase'] == 'End' and s['turn_count'] == 1 and s['to_play'] == 0:  # 項目 3 の補助確認
             own = [c for c in s['cards'] if c['controller'] == 0]
             self.ends.append(dict(step=n, hand=[int(c['code']) for c in own if c['location'] == HAND],
                                   free=5 - len({c['sequence'] for c in own if c['location'] == SZONE and c['sequence'] < 5})))
-        self.n += 1
+        self.n += 1  # 進めた後に対局が終わっても、この手は数える
         self.step(s, want_idx, n)
 
 
@@ -212,6 +234,50 @@ def _hist(line):
     if s['turn_count'] != 2 or s['chain_size']:
         raise Mismatch(None, f"hist を使い切っても 1 ターン目が終わっていない（ターン {s['turn_count']}）")
     return field(s)
+
+
+def end_state(s):
+    """後攻の手本の end と同じ形: 自分は席 1。盤面は両者の表側・裏側の位置まで含む。"""
+    return dict(win=False, done=False, lp=s['lp1'], olp=s['lp0'], turn=s['turn_count'],
+                field=sorted([c['controller'], c['location'], c['sequence'], c['code'], c['position']] for c in s['cards'] if c['location'] in (MZONE, SZONE, FZONE)),
+                hand=sorted(c['code'] for c in s['cards'] if c['controller'] == 1 and c['location'] == HAND))
+
+
+def second_goal(s):
+    """続いている後攻の手本の終わり: 相手の 3 ターン目の、最初のメインフェイズの選択。"""
+    return s['turn_count'] == 3 and s['to_play'] == 0 and s['phase'] == MAIN1 and s['message'] == 'select_idlecmd' and not s['chain_size']
+
+
+def _second_line(line):
+    """学習側が後攻。両席の選択番号をそのまま使い、自分の全ターンの手を記録と比べる。→ 終局か 3 ターン目のメインフェイズ開始時の状態"""
+    sess, hist, done = line.sess, line.rec['hist'], False
+    for j, idx in enumerate(hist):
+        s = sess.snapshot()
+        if second_goal(s):  # 盤面も LP も変えない手（フェイズの移動など）や、T3 メイン開始後に続けて終局した手本は、end の比較だけでは見つからない
+            raise Mismatch(None, f'3 ターン目のメインフェイズに着いた後に、余分な選択がある（hist の {j} 番目から {len(hist) - j} 手）')
+        mine, n = s['to_play'] == 1, line.n
+        try:
+            line.own(s, idx) if mine else line.step(s, idx)
+        except Over as exc:
+            if j != len(hist) - 1:
+                raise Mismatch(n if mine else line.n, f'hist の {j} 番目で対局が終わった（記録は {len(hist)} 手）') from exc
+            done = True
+        except Mismatch as exc:
+            if mine:
+                raise
+            raise Mismatch(line.n, f'この手の前にある相手側の選択（hist の {j} 番目）: {exc}') from exc
+    if line.n != len(line.labels):
+        raise Mismatch(line.n, f'自分の手の数がそろわない: 再生 {line.n}、labels {len(line.labels)}')
+    if done:
+        if (won := sess.winner()) is None:
+            raise Mismatch(None, '勝敗が付かずに対局が打ち切られた')
+        return dict(win=won == 1, done=True)
+    s = sess.snapshot()
+    if s['turn_count'] != 3 or s['chain_size']:
+        raise Mismatch(None, f"hist を使い切っても 2 ターン目が終わっていない（ターン {s['turn_count']}）")
+    if not second_goal(s):
+        raise Mismatch(None, f"hist を使い切った所が、相手の 3 ターン目の最初のメインフェイズではない（席 {s['to_play']}、フェイズ {s['phase']}、{s['message']}）")
+    return end_state(s)
 
 
 def _fixture(line):
@@ -244,17 +310,22 @@ def replay(open_session, rec, arrays):
         return dict(ok=False, step=None, error=f"seed {rec['seed']} と make の seed {rec['make']['seed']} が違う", ends=[])
     if rec.get('decisions', arrays['labels'].shape[0]) != arrays['labels'].shape[0]:
         return dict(ok=False, step=None, error=f"decisions {rec['decisions']} と labels の {arrays['labels'].shape[0]} 手が違う", ends=[])
+    if kind == 'second' and 'result' in rec and {k: rec['end'][k] for k in ('done', 'win')} != RESULTS[rec['result']]:
+        return dict(ok=False, step=None, error=f"result {rec['result']} と、終了時の状態 end（done {rec['end']['done']}、win {rec['end']['win']}）が合わない", ends=[])
     if (steps := own_steps(rec)) is None:
         raise Unsupported('自分の手の記録（mine）が未対応の形式')
     sess = open_session(rec['fixture'], rec['make'])
     line = Line(sess, rec, arrays, steps)
     try:
-        board = (_hist if kind == 'hist' else _fixture)(line)
+        board = dict(hist=_hist, fixture=_fixture, second=_second_line)[kind](line)
         if len(steps) != line.n:
             raise Mismatch(line.n, f'記録した自分の手は {len(steps)} 手、labels は {line.n} 手')
-        if any(isinstance(c, str) for c in rec['board']):  # 盤面をカード名で書いた手本（自動手本 v20 など）
+        if kind == 'second':
+            if bad := [k for k in sorted({*board, *rec['end']}) if board.get(k) != rec['end'].get(k)]:
+                raise Mismatch(None, '終了時の状態が record.json の end と違う: ' + '、'.join(f"{k} 再生 {board.get(k)} / 記録 {rec['end'].get(k)}" for k in bad))
+        elif any(isinstance(c, str) for c in rec['board']):  # 盤面をカード名で書いた手本（自動手本 v20 など）
             board = [_cards().name(c) for c in board]
-        if sorted(board) != sorted(rec['board']):
+        if kind != 'second' and sorted(board) != sorted(rec['board']):
             extra, lost = list(board), list(rec['board'])
             for c in rec['board']:
                 if c in extra:
@@ -302,7 +373,7 @@ class Engine:
 
 
 class Session:
-    """1 局。snapshot・row・step・ident・passive・lua_errors・close だけを replay() に見せる。"""
+    """1 局。snapshot・row・step・winner・ident・passive・lua_errors・close だけを replay() に見せる。"""
 
     def __init__(self, engine, fixture, make):
         self.T, self.np, self.native = engine.T, engine.np, engine.E.v.native
@@ -324,7 +395,12 @@ class Session:
 
     def step(self, idx):
         self.obs, _, term, trunc, self.info = self.box['env'].step(self.np.array([idx], self.np.int32))
+        self.won = int(self.info['raw_winner'][0]) if term[0] else None
         return bool(term[0] or trunc[0])
+
+    def winner(self):
+        """終局したときの勝者の席。手数の上限などで打ち切られたなら None。"""
+        return self.won
 
     def lua_errors(self):
         return self.native.get_lua_error_count() - self.lua0
