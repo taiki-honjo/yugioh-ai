@@ -83,11 +83,14 @@ SORT_KEYS = {
 # カードの移動の記録（benchmark_events）には召喚・サーチの区切りが無く、再度召喚は現れもしないので、ニビル（c27204311.lua）・ドロール
 # （c94145021.lua）・増Ｇ（c23434538.lua）と同じイベントを、同じ種類の効果で受け取る。書き出すだけで、対局は何も変えない。
 # 1 イベントが 1 行: 印、種類、カードごとの「プレイヤー:元の場所:番号:モンスターか」。
-# utility.lua を読む時点では効果を登録できないので、最初のカードが効果を作るときに登録する。
+# utility.lua を読む時点では効果を登録できないので、相手デッキの末尾に必ず 1 枚入れる効果モンスター（HOOK_CARD）の
+# 初期化フックまたは最初の Effect.CreateEffect で 1 度だけ登録する（通常モンスターだけのデッキでも必ず動く）。
+HOOK_CARD = 71625222  # 時の魔術師（起動効果のみで手札・墓地・山札に作用しない）
 MARK = 'BOARD-SIM-EVENT'
 RECORDER = """
 do
 	local create=Effect.CreateEffect
+	local done=false
 	local function watch(code,kind,player,from)
 		local e=Effect.GlobalEffect()
 		e:SetType(EFFECT_TYPE_FIELD+EFFECT_TYPE_CONTINUOUS)
@@ -103,16 +106,22 @@ do
 		end)
 		Duel.RegisterEffect(e,0)
 	end
-	Effect.CreateEffect=function(...)
+	function _G._board_sim_init()
+		if done then return end
+		done=true
 		Effect.CreateEffect=create
 		watch(EVENT_SUMMON_SUCCESS,"summon",Card.GetSummonPlayer,Card.GetPreviousLocation)
 		watch(EVENT_SPSUMMON_SUCCESS,"special",Card.GetSummonPlayer,Card.GetSummonLocation)
 		watch(EVENT_TO_HAND,"hand",Card.GetControler,Card.GetPreviousLocation)
 		print("%s ready")
+	end
+	Effect.CreateEffect=function(...)
+		_G._board_sim_init()
 		return create(...)
 	end
 end
 """ % (MARK, MARK)
+HOOK_WRAPPER = f'\ndo local _f=c{HOOK_CARD}.initial_effect; function c{HOOK_CARD}.initial_effect(c) if _G._board_sim_init then _G._board_sim_init() end; if _f then return _f(c) end end end\n'
 
 
 # --- 誘発の指定と、相手のデッキ ---
@@ -143,13 +152,14 @@ def batches(traps: list[str]) -> list[list[str]]:
 
 
 def opponent_cards(traps: Iterable[str]) -> dict[int, list[int]]:
-    """相手のカード（場所 → 番号）。誘発を 1 枚ずつ手札に置き、残りは board_sim_reproduce.py と同じ通常モンスターで埋める。"""
+    """相手のカード（場所 → 番号）。誘発を 1 枚ずつ手札に置き、山札の末尾に記録初期化用の 1 枚、残りを通常モンスターで埋める。"""
     rows = [TRAPS[k] for k in traps]
     hand = [t.code for t in rows]
     M.need(len(hand) <= HAND_LIMIT, '相手の手札', f'{HAND_LIMIT} 枚を超えます')
     deck = [c for t in rows for c in t.deck]
     return {M.HAND: hand + [M.OPPONENT_CARD] * (HAND_LIMIT - len(hand)),
-            M.DECK: deck + [M.OPPONENT_CARD] * (M.OPPONENT_DECK - HAND_LIMIT - len(deck)), M.EXTRA: [c for t in rows for c in t.extra]}
+            M.DECK: deck + [M.OPPONENT_CARD] * (M.OPPONENT_DECK - HAND_LIMIT - len(deck) - 1) + [HOOK_CARD],
+            M.EXTRA: [c for t in rows for c in t.extra]}
 
 
 def build_fixture(data: dict, opponent: dict[int, list[int]]) -> list[list[int]]:
@@ -249,7 +259,7 @@ class Tracker(M.Reproducer):
 
 
 def gamma_blocked(s: dict, cards: D.Cards) -> Optional[str]:
-    """自分の手札にγがあるとして、この盤面で発動できない理由（c38814750.lua の条件のうち、自分の盤面で決まるもの）。"""
+    """自分の手札にγがあるとして、盤面と山札・手札・墓地から分かる発動不可の理由（概算。特殊召喚制限やゾーン使用不可などの継続効果は見ていない）。"""
     own = [c for c in s['cards'] if c['controller'] == 0]
     monsters = [c for c in own if c['location'] == MZONE]
     if monsters and not any(cards.canonical(c['code']) == cards.canonical(LAMBDA) and c['position'] & FACEUP and not c.get('disabled') for c in monsters):
@@ -283,12 +293,18 @@ def parse_successes(text: str) -> tuple[list[dict], list[str]]:
 
 
 def make_scripts(source: Path, folder: Path) -> None:
-    """カードスクリプトのフォルダの写し（中身はリンク）。utility.lua にだけ、イベントを書き出す仕掛けを足す。"""
+    """カードスクリプトのフォルダの写し（中身はリンク）。utility.lua と HOOK_CARD の初期化に、イベントを書き出す仕掛けを足す。"""
     folder.mkdir()
+    hook_name = f'c{HOOK_CARD}.lua'
     for entry in os.scandir(source):
-        if entry.name != 'utility.lua':
+        if entry.name not in ('utility.lua', hook_name):
             os.symlink(entry.path, folder / entry.name)
     (folder / 'utility.lua').write_bytes((source / 'utility.lua').read_bytes() + RECORDER.encode())
+    hook_src = source / hook_name
+    if hook_src.exists():
+        (folder / hook_name).write_bytes(hook_src.read_bytes() + HOOK_WRAPPER.encode())
+    else:
+        (folder / hook_name).write_bytes(f'function c{HOOK_CARD}.initial_effect(c)\n\tif _G._board_sim_init then _G._board_sim_init() end\nend\n'.encode())
 
 
 class Session(T.PlaySession):
@@ -514,7 +530,8 @@ def output(out: Optional[Path]) -> Iterator[Callable[[str], None]]:
         yield lambda text: None
         return
     M.need(out.name not in ('', '.', '..'), str(out), '出力先の名前が不正です')
-    path = Path(os.path.abspath(out))
+    M.need('..' not in out.parts, str(out), '出力先に .. は使えません')
+    path = out if out.is_absolute() else Path(os.getcwd()) / out
     with S.opened_folder(path.parent) as fd:
         with contextlib.suppress(FileNotFoundError):
             os.stat(path.name, dir_fd=fd, follow_symlinks=False)

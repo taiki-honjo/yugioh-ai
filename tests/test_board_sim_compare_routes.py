@@ -178,10 +178,12 @@ class Opponent(unittest.TestCase):
         self.assertEqual((cards[DECK].count(49036338), cards[EXTRA]), (1, []))
 
     def test_own_side_is_the_same_as_reproduce(self):
-        d, sides = data(), []
-        for rows in (M.build_fixture(d), R.build_fixture(d, R.opponent_cards([]))):
-            sides.append([sorted(r for r in rows if r[1] == p) for p in (0, 1)])
-        self.assertEqual(*sides)
+        d = data()
+        base, ours = M.build_fixture(d), R.build_fixture(d, R.opponent_cards([]))
+        self.assertEqual([r for r in base if r[1] == 0], [r for r in ours if r[1] == 0])
+        opp_base, opp_ours = ([r for r in rows if r[1] == 1] for rows in (base, ours))
+        self.assertEqual(len(opp_ours), len(opp_base))
+        self.assertEqual(sum(r[0] == R.HOOK_CARD and r[3] == DECK for r in opp_ours), 1)
 
     def test_start_is_checked(self):
         fixture = R.build_fixture(data(), R.opponent_cards(['harmonia', 'gamma']))
@@ -515,12 +517,14 @@ class Command(unittest.TestCase):
         real = self.dir / 'real'
         (real / 'sub').mkdir(parents=True)
         (self.dir / 'link').symlink_to(real)
-        for path in ('link/out.json', 'link/sub/out.json'):
+        for path in ('link/out.json', 'link/sub/out.json', 'link/../out.json', 'real/../out.json'):
             with self.subTest(path):
                 code, _, err = self.run_main(self.routes[0], '--out', self.dir / path)
                 self.assertEqual((code, self.plays), (2, []))
-                self.assertIn('シンボリックリンク', err)
+                self.assertRegex(err, 'シンボリックリンク|\\.\\.')
         self.assertEqual(sorted(p.name for p in real.rglob('*')), ['sub'])
+        with R.S.opened_folder(Path('/')) as root_fd:
+            os.fsync(root_fd)  # O_PATH ではなく O_RDONLY で開かれていること（EBADF にならない）
 
     def test_output_stays_in_the_folder_opened_first(self):
         """再生の途中で親フォルダがリンクに差し替えられても、リンク先には書かない。"""
@@ -540,10 +544,21 @@ class Command(unittest.TestCase):
     def test_temporary_file_is_exclusive_and_does_not_follow_links(self):
         victim = self.dir / 'victim'
         victim.write_text('大事')
-        (self.dir / '.board-sim-fixed.tmp').symlink_to(victim)
+        tmp = self.dir / '.board-sim-fixed.tmp'
+        tmp.symlink_to(victim)
         with mock.patch.object(R.S.secrets, 'token_hex', lambda n: 'fixed'):
             self.assertEqual(self.run_main(self.routes[0], '--out', self.out)[0], 2)
-        self.assertEqual((victim.read_text(), self.out.exists()), ('大事', False))
+        self.assertEqual((victim.read_text(), tmp.is_symlink(), self.out.exists()), ('大事', True, False))
+
+    def test_make_scripts_hooks_opponent_hook_card(self):
+        src, dst = self.dir / 'src', self.dir / 'dst'
+        src.mkdir()
+        (src / 'utility.lua').write_text('-- util\n')
+        (src / 'other.lua').write_text('-- other\n')
+        R.make_scripts(src, dst)
+        self.assertIn('_board_sim_init', (dst / 'utility.lua').read_text())
+        self.assertIn('_board_sim_init', (dst / f'c{R.HOOK_CARD}.lua').read_text())
+        self.assertTrue((dst / 'other.lua').is_symlink())
 
     def test_file_and_folder_are_synced(self):
         synced, real = [], os.fsync
