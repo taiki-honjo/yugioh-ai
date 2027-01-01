@@ -6,6 +6,7 @@ import hashlib
 import io
 from itertools import combinations
 import json
+import os
 from pathlib import Path
 import shutil
 import sqlite3
@@ -25,6 +26,7 @@ VERSION = D.LATEST_ENGINE
 STARTER, PAIR_A, PAIR_B, TRAP, BRICK, ALT, SWAP = 1001, 1002, 1003, 1004, 1014, 1051, 1020
 MAIN = [c for c in range(1001, 1014) for _ in range(3)] + [BRICK]
 EXTRA = list(range(2001, 2016))
+SWAPPED = ([*MAIN[:-1], SWAP], EXTRA)
 SPLIT = [1005, 1006, 1007, 1008, 1009]
 BLOBS = {name: name.encode() for name in D.ENGINE_FILES} | {'cards.json': json.dumps(
     [[c, 0, 0x21 if c < 2000 else 0x41, f'カード{c}', 1] for c in (*range(1001, 1021), *EXTRA)]).encode()}
@@ -109,13 +111,19 @@ class ExactTest(unittest.TestCase):
                            (lambda h: 1005 in h and 1006 in h and 1007 in h and 1008 in h and 1009 in h, {*range(1005, 1010)}), (lambda h: False, set()),
                            (lambda h: len(h) < 4, codes), (lambda h: {1005, 1006} <= h, codes), (lambda h: h.issuperset({1005}), codes), (lambda h: isinstance(h, frozenset), codes)):
             self.assertEqual(B.relevant_cards(rule, codes, 'x'), want)
+        for rule in (lambda h: isinstance(h, frozenset) and 1005 in h, lambda h: type(h) is frozenset and 1005 in h and 1006 in h,
+                     lambda h: 1007 in h or isinstance(h, frozenset) and 1005 in h):  # 記録役では、見る札を見落とす
+            self.assertEqual(B.relevant_cards(rule, codes, 'x'), codes)
+            with self.assertRaisesRegex(M.InputError, '上限'):
+                B.relevant_cards(rule, set(range(990, 1030)), 'x')
         with self.assertRaisesRegex(M.InputError, '上限'):  # 見る札が分からず、数えきれない
             B.relevant_cards(lambda h: len(h) < 4, set(range(60)), 'x')
 
     def test_opaque_rule_is_still_exact(self):
-        config = dataclasses.replace(CONFIG, has_starter=lambda hand: len(hand) <= 3)
         main = [1001] * 3 + [1002] * 3 + [1003] * 3 + [TRAP] * 3 + [1005, BRICK]
-        self.check(main, B.config_starter(config, set(main)), config.has_starter)
+        for rule in (lambda hand: len(hand) <= 3, lambda hand: isinstance(hand, frozenset) and STARTER in hand):
+            config = dataclasses.replace(CONFIG, has_starter=rule)
+            self.check(main, B.config_starter(config, set(main)), rule)
 
     def test_wilson(self):
         for hits, of, low, high in ((0, 10, 0.0, 0.27753), (10, 10, 0.72247, 1.0), (5, 10, 0.23659, 0.76341), (81, 263, 0.25529, 0.36621), (3, 3, 0.43850, 1.0)):
@@ -243,7 +251,8 @@ class ExactCliTest(Base):
         for bad in (text.replace('\n', '\r\n'), text.replace('1005\n', '1005 \n', 1), text.replace('1005\n', '1005\n\n', 1)):  # エンジンが別のデッキとして読む
             self.exact('--deck', f'A={self.base}', '--deck', f'B={self.write("bad.ydk", bad)}', want=2)
         for argv in (['--config', 'fake'], ['--config', 'fake', '--config', 'fake'], ['--config', 'none', *good], [*good, '--rules', 'none'], [*good, '--starter', '1019'],
-                     [*good, '--garnet', '1019'], ['--deck', f'A={self.d}/none.ydk', *good[2:]]):
+                     [*good, '--garnet', '1019'], [*good, '--starter', f'{STARTER}+{ALT}'], [*good, '--starter', f'{PAIR_A},{PAIR_B}+{ALT}+{STARTER}'],
+                     ['--deck', f'A={self.d}/none.ydk', *good[2:]]):
             self.exact(*argv, want=2)
         for argv in (['--deck', 'x'], ['--deck', '=x'], ['--starter', 'a'], ['--starter', '1+1'], ['--starter', '1++2'], ['--starter', ''], ['--garnet', '0'], ['--garnet', '1,,2']):
             with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
@@ -403,7 +412,65 @@ class SampleTest(Base):
         self.answer = lambda share: 'found'
         self.sample('--resume', '--retry-timeouts', '--timeout', 9)
         summary = self.load('summary.json')
-        self.assertEqual((summary['budget']['timeout'], summary['stages']['core']['B']['reach_rate']), (9, 1.0))
+        everything = [{'budget': {'timeout': 9, 'max_nodes': 0, 'max_iterations': 0}, 'questions': summary['questions']['distinct']}]
+        self.assertEqual((summary['budgets'], summary['stages']['core']['B']['reach_rate']), (everything, 1.0))
+        self.sample('--resume')  # 続きを動かしても、上限は解き直したときのまま
+        self.assertEqual(self.load('summary.json'), summary)
+
+    def test_mixed_budgets(self):
+        self.answer = lambda share: 'timeout' if PAIR_A in share['hand'] else 'found'
+        self.sample('--timeout', 1)
+        slow = sum(r['status'] == 'timeout' for r in self.rows())
+        self.answer = lambda share: 'found'
+        self.assertIn('1 秒 が', self.sample('--resume', '--retry-timeouts', '--timeout', 9, '--max-nodes', 5))
+        text = self.sample('--resume')
+        summary = self.load('summary.json')
+        fast = summary['questions']['distinct'] - slow
+        self.assertTrue(slow and fast)
+        self.assertEqual(summary['budgets'], [{'budget': {'timeout': 1, 'max_nodes': 0, 'max_iterations': 0}, 'questions': fast},
+                                              {'budget': {'timeout': 9, 'max_nodes': 5, 'max_iterations': 0}, 'questions': slow}])
+        self.assertIn(f'1 秒 が {fast} 問、9 秒・ノード 5 が {slow} 問', text)
+        rows = (self.out / 'rows.jsonl').read_text(encoding='utf-8')
+        (self.out / 'rows.jsonl').write_text(rows.replace('"budget": {"timeout": 1.0', '"budget": {"timeout": "x"'), encoding='utf-8')
+        self.assertIn('budget', self.sample('--resume', want=2))
+
+    def test_foreign_summary_is_kept(self):
+        """summary.json がこのコマンドの集計でなければ、消しも置き換えもしない。found.jsonl には触らない。"""
+        self.answer = lambda share: 'timeout'
+        self.sample()
+        ours, found, target = self.out / 'summary.json', self.write('out/found.jsonl', 'ほかのファイル'), self.d / 'target.json'
+        good = ours.read_text(encoding='utf-8')
+        target.write_text(good, encoding='utf-8')
+        rows, solved = (self.out / 'rows.jsonl').read_bytes(), len(self.solved)
+        for make in (lambda: ours.write_text(json.dumps({'schema': S.SUMMARY_SCHEMA}), encoding='utf-8'), lambda: ours.write_text('[]', encoding='utf-8'),
+                     lambda: ours.write_text('メモ', encoding='utf-8'), lambda: ours.write_bytes(b'\xff'), lambda: ours.symlink_to(target),
+                     lambda: ours.symlink_to(self.d / 'nowhere'), lambda: os.mkfifo(ours)):
+            ours.unlink()
+            make()
+            before = ours.lstat()
+            for argv in ([], ['--retry-timeouts', '--timeout', 9]):
+                self.assertIn('summary.json', self.sample('--resume', *argv, want=2))
+            self.assertEqual(ours.lstat(), before)
+        self.assertEqual(((self.out / 'rows.jsonl').read_bytes(), len(self.solved), target.read_text(encoding='utf-8')), (rows, solved, good))
+        ours.unlink()
+        ours.write_text(good, encoding='utf-8')
+        self.answer = lambda share: 'found'
+        self.sample('--resume', '--retry-timeouts', '--timeout', 9)  # 自分の集計なら置き換える
+        self.assertEqual(self.load('summary.json')['stages']['core']['B']['reach_rate'], 1.0)
+        self.assertEqual(found.read_text(encoding='utf-8'), 'ほかのファイル')
+
+    def test_summary_made_during_the_search_is_kept(self):
+        def answer(share):
+            self.write('out/summary.json', '先客')
+            return 'found'
+        self.answer = answer
+        self.assertIn('summary.json', self.sample(want=2))
+        self.assertEqual((self.out / 'summary.json').read_text(encoding='utf-8'), '先客')
+        (self.out / 'summary.json').unlink()
+        with mock.patch.object(B, 'own_summary', return_value=False):
+            self.write('out/summary.json', '先客')  # 確かめた直後に作られた
+            self.assertIn('途中で作られた', self.sample('--resume', want=2))
+        self.assertEqual((self.out / 'summary.json').read_text(encoding='utf-8'), '先客')
 
     def test_tampered_records(self):
         self.answer = lambda share: 'found'
@@ -443,6 +510,33 @@ class SampleTest(Base):
         with mock.patch.dict(K.CONFIGS, {'other': other}):
             self.assertIn('目標盤面が', self.sample(decks=['--config', 'fake', '--config', 'other'], want=2))
 
+    def test_goal_cards_must_be_in_every_deck(self):
+        """目標のカードを抜いた候補は、全手が対象外になって到達率が欠けるので、探索の前に断る。"""
+        no_extra = self.ydk('no-extra.ydk', extra=EXTRA[1:])
+        no_main = self.ydk('no-main.ydk', [*(c for c in MAIN if c != 1012), 1015, 1015, 1015])
+        for path, stage, card in ((no_extra, 'full', 2001), (no_main, 'core', 1012)):
+            text = self.sample('--stage', stage, decks=['--config', 'fake', '--deck', f'抜き={path}', '--rules', 'fake'], want=2)
+            self.assertIn(f'抜き: {stage} の目標', text)
+            self.assertIn(f'[{card}] があと 1 枚', text)
+        self.assertEqual((self.out.exists(), self.solved), (False, []))
+        twice = dataclasses.replace(CONFIG, goals=(K.Goal('core', '2 枚', (BRICK,), grave=(BRICK,)),))  # 場所をまたいだ枚数も数える
+        with mock.patch.dict(K.CONFIGS, {'fake': twice}):
+            self.assertIn('[1014] があと 1 枚', self.sample(decks=['--config', 'fake', '--deck', f'EX={self.extra}', '--rules', 'fake'], want=2))
+        self.sample('--stage', 'core', decks=['--config', 'fake', '--deck', f'抜き={no_extra}', '--rules', 'fake'])  # core には要らない
+
+    def test_same_family_needs_the_same_evaluation_hands(self):
+        policy = json.loads((self.d / 'policy/Fake.json').read_text(encoding='utf-8'))
+        policy['eval_sets'].append({'entry_attr': 'CASES', 'role': 'heldout'})
+        self.write('policy/Fake.json', policy)
+        self.write('a.json', [[1001, *SPLIT[1:]]])
+        self.write('b.json', [[1002, *SPLIT[1:]]])
+        self.write('c.json', [[*reversed(SPLIT[1:]), ALT]])  # 中身は a と同じ
+        made = {n: dataclasses.replace(CONFIG, name=n, substitutes={'entry_attr:CASES': K.Source(f'{n}.json')}) for n in 'abc'}
+        with mock.patch.dict(K.CONFIGS, made):
+            self.assertIn('評価手札が 2 手', self.sample(decks=['--config', 'a', '--config', 'b'], want=2))
+            self.assertEqual((self.out.exists(), self.solved), (False, []))
+            self.sample(decks=['--config', 'a', '--config', 'c'])
+
     def test_unsupported_card_is_not_a_failure_to_reach(self):
         ledger = [(*row[:4], 0) if row[0] == STARTER else row for row in json.loads(BLOBS['cards.json'])]
         with mock.patch.object(D, 'parse_ledger', return_value=ledger):
@@ -453,14 +547,14 @@ class SampleTest(Base):
 
 
 class ResilienceTest(Base):
-    def report(self, name, windows, traps=('ash', 'nibiru', 'droll'), seed=1, hand=('カード1001', *(f'カード{c}' for c in SPLIT[1:])), **more):
-        routes = [{'label': f'r{n}', 'status': 'measured', 'hand': list(hand), 'traps': {k: {'windows': w} for k in traps},
+    def report(self, name, windows, traps=('ash', 'nibiru', 'droll'), seed=1, hand=('カード1001', *(f'カード{c}' for c in SPLIT[1:])), deck=(MAIN, EXTRA), **more):
+        routes = [{'label': f'r{n}', 'status': 'measured', 'hand': list(hand), 'deck': deck and dict(zip(('main', 'extra'), deck)), 'traps': {k: {'windows': w} for k in traps},
                    'metrics': {'droll': {'searches_after': w} if 'droll' in traps else None, 'special_summon_times': 3, 'deck_extra_ss': 1,
                                'remaining_hand_traps': {'usable': 2}}} for n, w in enumerate(windows)]
         return self.write(name, {'schema': R.SCHEMA, 'seed': seed, 'traps': list(traps), 'routes': routes, **more})
 
     def test_combined_table(self):
-        a, b = self.report('a.json', [1, 4]), self.report('b.json', [2])
+        a, b = self.report('a.json', [1, 4]), self.report('b.json', [2], deck=SWAPPED)
         text = self.sample('--resilience', f'fake={a}', '--resilience', f'B={b}')
         row = next(line for line in text.partition('総合: core')[2].splitlines() if line.startswith('1  fake')).split()
         got = self.load('summary.json')
@@ -482,9 +576,44 @@ class ResilienceTest(Base):
         for argv in ([f'x={good}'], [f'fake={good}', f'fake={good}'], [f'fake={self.d}/none.json'], [f'fake={self.write("x.json", "[")}'], [f'fake={self.write("x1.json", failed)}'],
                      [f'fake={self.report("x2.json", [1], schema="other")}'], [f'fake={self.report("x3.json", [])}'], [f'fake={self.report("x4.json", ["1"])}'],
                      [f'fake={self.report("x5.json", [1], hand=["カード1020"])}'],  # fake のデッキには無いカード
-                     [f'fake={good}', f'B={self.report("x6.json", [1], seed=2)}'], [f'fake={good}', f'B={self.report("x7.json", [1], traps=("ash",))}']):
+                     [f'fake={good}', f'B={self.report("x6.json", [1], seed=2, deck=SWAPPED)}'], [f'fake={good}', f'B={self.report("x7.json", [1], traps=("ash",), deck=SWAPPED)}']):
             self.sample(*(w for x in argv for w in ('--resilience', x)), want=2)
         self.assertEqual((self.out.exists(), self.solved), (False, []))
+
+    def test_measured_deck_must_match(self):
+        """初手がどちらの構築からも引けても、メインか EX が違う構築の測定は受け取らない。"""
+        for n, (label, deck) in enumerate((('B', (MAIN, EXTRA)), ('fake', SWAPPED), ('fake', (MAIN, EXTRA[:-1])), ('fake', ([*MAIN, 1015], EXTRA)))):
+            self.assertIn('違う構築', self.sample('--resilience', f'{label}={self.report(f"d{n}.json", [1], deck=deck)}', want=2))
+        for n, deck in enumerate((([], EXTRA), (MAIN, None), (['1001'], EXTRA), (MAIN,))):
+            self.sample('--resilience', f'fake={self.report(f"e{n}.json", [1], deck=deck)}', want=2)
+        mixed = json.loads(self.report('m.json', [1, 2]).read_text(encoding='utf-8'))
+        mixed['routes'][1]['deck']['main'] = SWAPPED[0]  # 1 本だけ違っても断る
+        self.sample('--resilience', f'fake={self.write("m.json", mixed)}', want=2)
+        self.assertEqual((self.out.exists(), self.solved), (False, []))
+        self.sample('--resilience', f'fake={self.report("ok.json", [1], deck=([ALT, *reversed(MAIN[1:])], EXTRA[::-1]))}')  # 並びとイラスト違いは問わない
+
+    def test_old_report_is_checked_against_the_route(self):
+        """deck の無い古い JSON は、元の手順の JSON を SHA-256 で照合できたときだけ受け取る。"""
+        def old(name, **more):
+            data = json.loads(self.report(name, [1], deck=None).read_text(encoding='utf-8'))
+            del data['routes'][0]['deck']
+            data['routes'][0].update(more)
+            return self.write(name, data)
+        route = self.write('route.json', '手順')
+        digest = hashlib.sha256('手順'.encode()).hexdigest()
+
+        def loaded(main):
+            return mock.patch.object(M, 'load_route', return_value={'deck': {'main': [{'code': c} for c in main], 'extra': [{'code': c} for c in EXTRA]}})
+        with loaded(MAIN):
+            for more in ({}, {'path': str(route)}, {'path': str(route), 'sha256': '0' * 64}, {'path': str(self.d / 'none.json'), 'sha256': digest}):
+                self.assertIn('測り直して', self.sample('--resilience', f'fake={old("old.json", **more)}', want=2))
+        good = old('old.json', path=str(route), sha256=digest)
+        self.assertIn('測り直して', self.sample('--resilience', f'fake={good}', want=2))  # 手順の JSON ではない
+        with loaded(SWAPPED[0]):
+            self.assertIn('違う構築', self.sample('--resilience', f'fake={good}', want=2))
+        self.assertFalse(self.out.exists())
+        with loaded(MAIN):
+            self.sample('--resilience', f'fake={good}')
 
 
 if __name__ == '__main__':

@@ -100,8 +100,9 @@ class Probe(Set):
 def relevant_cards(rule: Callable[[frozenset[int]], bool], codes: set[int], where: str) -> set[int]:
     """rule の結果に影響し得る札。
 
-    札の集合 R について、R の中だけから作ったどの手札でも rule が R の札しか尋ねないなら、ほかの札が混ざっても同じ順に同じ答えが返るので、結果は
-    R の部分だけで決まる。R を、尋ねられた札で広げながら、これが成り立つまで繰り返す（決定的な rule なら推測は入らない）。"""
+    R の中だけから作ったどの手札でも rule が R の札しか尋ねなくなるまで、尋ねられた札で R を広げる。記録役は本物の frozenset ではないので、
+    型を調べる rule などでは見落とす。そこで最後に、あり得るすべての札の組で rule(手札) と rule(手札のうち R の部分) が同じことを確かめ、違えば
+    全種類を区別する。rule に求めるのは、同じ手札に同じ答えを返すことだけ。"""
     found: set[int] = set()
     done: set[frozenset[int]] = set()
     while True:
@@ -121,8 +122,17 @@ def relevant_cards(rule: Callable[[frozenset[int]], bool], codes: set[int], wher
                 return set(codes)
             new |= probe.asked & codes
         if new == found:
-            return found
+            break
         found = new
+    answers: dict[frozenset[int], bool] = {}
+    for hand in (frozenset(x) for n in range(HAND + 1) for x in combinations(sorted(codes), n)):
+        part = hand & found
+        if part not in answers:
+            answers[part] = bool(rule(part))
+        if bool(rule(hand)) != answers[part]:
+            need_range(codes, MAX_RELEVANT, where)
+            return set(codes)
+    return found
 
 
 def config_starter(config: K.DeckConfig, codes: set[int]) -> Starter:
@@ -257,7 +267,10 @@ def analyse(decks: list[Deck], args: argparse.Namespace, cards: T.Cards) -> dict
     traps = R.load_hand_traps(cards)
     pool = {c for d in decks for c in d.main}
     garnets = {norm(c) for codes in args.garnet for c in codes}
-    clauses = [frozenset(map(norm, x)) for part in args.starter for x in part]
+    clauses = []
+    for x in (x for part in args.starter for x in part):
+        clauses.append(frozenset(map(norm, x)))
+        M.need(len(clauses[-1]) == len(x), '--starter', f'{"+".join(map(str, sorted(x)))} は、イラスト違いをそろえると同じカードが重なります（組み合わせは別々のカードで書いてください）')
     for option, codes in (('--garnet', garnets), ('--starter', {c for x in clauses for c in x})):
         M.need(codes <= pool, option, f'どの構築のメインデッキにも無いカードです: {"、".join(f"{cards.name(c)} [{c}]" for c in sorted(codes - pool))}')
     listed = listed_starter(clauses) if clauses else None
@@ -363,8 +376,8 @@ def make_question(deck: Deck, hand: dict, goal: K.Goal, version: str, cards: D.C
         return S.Question(F.sha(key)[:32], info, None, None, [str(e)])
 
 
-def choose_goals(decks: list[Deck], stages: list[str]) -> dict[str, list[K.Goal]]:
-    """段階 → 構築ごとの目標。構築によって目標の中身が違えば、比較にならないので断る。"""
+def choose_goals(decks: list[Deck], stages: list[str], cards: D.Cards) -> dict[str, list[K.Goal]]:
+    """段階 → 構築ごとの目標。構築によって目標の中身が違うか、目標のカードが足りない構築があれば、比較にならないので断る。"""
     for d in decks:
         M.need(d.rules, d.label, '目標盤面と評価手札が決まりません。--rules で DeckConfig を指定してください')
     out = {}
@@ -372,6 +385,11 @@ def choose_goals(decks: list[Deck], stages: list[str]) -> dict[str, list[K.Goal]
         goals = [next((g for g in d.rules.goals if g.id == stage), None) for d in decks]
         M.need(None not in goals, '--stage', f'{stage} の目標が無い構築があります（{decks[0].label} にあるもの: {"、".join(g.id for g in decks[0].rules.goals)}）')
         M.need(len({F.sha([g.share(), g.zones]) for g in goals}) == 1, '--stage', f'{stage} の目標盤面が構築によって違うので、比べられません')
+        wanted = Counter(D.Cards.canonical(cards, c) for codes in goals[0].share().values() for c in codes)
+        for d in decks:  # 問題を作る encode_share と同じ条件（そろえ方もサイトと同じ）
+            short = wanted - Counter([*d.main, *d.extra])
+            M.need(not short, d.label, f'{stage} の目標に要るカードがデッキに足りないので、どの初手でも届きません: '
+                   + '、'.join(f'{cards.name(c)} [{c}] があと {n} 枚' for c, n in sorted(short.items())))
         out[stage] = goals
     return out
 
@@ -399,7 +417,47 @@ def tally(rows: list[dict]) -> dict:
             'distinct_questions': len({r['id'] for r in rows}), 'mean_elapsed_ms': sum(timed) / len(timed) if timed else None}
 
 
+def used_budgets(rows: list[dict], where: str) -> list[dict]:
+    """最終結果を出した探索の上限ごとの問題数（解き直した問題は、解き直したときの上限）。探索していない対象外は数えない。"""
+    count: Counter = Counter()
+    for r in rows:
+        if r['status'] != 'out_of_scope':
+            M.need(S.is_budget(r.get('budget')), where, f'{r["id"]} の上限（budget）が読めません')
+            count[tuple(r['budget'][k] for k in S.DEFAULT_BUDGET)] += 1
+    return [{'budget': dict(zip(S.DEFAULT_BUDGET, values)), 'questions': n} for values, n in sorted(count.items())]
+
+
+def own_summary(out: S.Output) -> bool:
+    """summary.json があるか。このコマンドが書いたものでなければ（リンクも含む）、消しも置き換えもせずに断る。"""
+    where = f'{out.path}/summary.json'
+    try:
+        os.stat('summary.json', dir_fd=out.fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return False
+    try:
+        old = json.loads(out.read('summary.json'))
+    except (ValueError, RecursionError) as e:
+        raise e if isinstance(e, M.InputError) else M.InputError(f'{where}: このコマンドの集計として読めないので、置き換えません: {e}') from e
+    M.need(isinstance(old, dict) and old.get('schema') == SUMMARY_SCHEMA, where, 'このコマンドの集計ではないので、置き換えません')
+    return True
+
+
 # --- Phase 5a の取り込み ---
+
+def measured_deck(route: dict, where: str, cards: D.Cards) -> list[Counter]:
+    """手順を測ったデッキの [メイン, EX]。deck が無い古い JSON では、元の手順の JSON を、記録された SHA-256 と照合して読む。"""
+    deck = route.get('deck')
+    if deck is None:
+        where = f'{where}: 手順 {route["label"]} を測ったデッキの記録が無く、元の手順の JSON（{route.get("path")}）でも確かめられません'
+        try:
+            text = T.read_input(Path(route['path']))
+            M.need(hashlib.sha256(text.encode()).hexdigest() == route['sha256'], route['path'], '測ったときと中身が違います')
+            deck = {k: [c['code'] for c in v] for k, v in M.load_route(text)['deck'].items() if k in ('main', 'extra')}
+        except (M.InputError, KeyError, TypeError) as e:
+            raise M.InputError(f'{where}（board_sim_compare_routes.py で測り直してください）: {e}') from e
+    M.need(all(isinstance(deck[k], list) and all(map(D.is_int, deck[k])) for k in ('main', 'extra')), where, f'手順 {route["label"]} の deck が読めません')
+    return [Counter(map(cards.canonical, deck[k])) for k in ('main', 'extra')]
+
 
 def load_resilience(pairs: list[tuple[str, str]], decks: list[Deck], cards: D.Cards) -> dict[str, dict]:
     """board_sim_compare_routes.py --out の JSON → 構築ごとの、手順 1 本あたりの平均。測った条件が構築によって違えば断る。"""
@@ -414,7 +472,9 @@ def load_resilience(pairs: list[tuple[str, str]], decks: list[Deck], cards: D.Ca
             M.need(isinstance(routes, list) and routes and all(r['status'] == 'measured' for r in routes), text, '測れた手順だけの比較ではありません')
             main = Counter(map(cards.name, known[label].main))
             for r in routes:
-                M.need(not Counter(r['hand']) - main, text, f'手順 {r["label"]} の初手が、{label} のメインデッキから引けません（ラベルの取り違え？）')
+                M.need(measured_deck(r, text, cards) == [Counter(known[label].main), Counter(known[label].extra)], text,
+                       f'手順 {r["label"]} は、{label} と違う構築（メインか EX）で測られています（ラベルの取り違え？）')
+                M.need(not Counter(r['hand']) - main, text, f'手順 {r["label"]} の初手が、{label} のメインデッキから引けません')
                 M.need(set(r['traps']) == set(data['traps']), text, '手順によって、測った誘発が違います')
             scores = [R.score(r) for r in routes]
             M.need(all(D.is_int(v) for s in scores for v in s.values()), text, '指標が整数ではありません')
@@ -445,7 +505,9 @@ def sample_text(summary: dict) -> list[str]:
                           *(None if mean.get(k) is None else f'{mean[k]:.1f}' for k in RESILIENCE)])
         lines += ['', f'総合: {stage}（展開率は標本、事故率・期待誘発は全初手の厳密値、誘発耐性は手順 1 本あたりの平均。- は未測定）', *R.table(total)]
     q = summary['questions']
-    return [*lines, '', f'探索した問題 {q["distinct"]}（延べ {q["uses"]}、同じ問題の使い回し {q["reused"]}）']
+    limits = [f'{b["budget"]["timeout"]:g} 秒' + ''.join(f'・{name} {b["budget"][k]}' for k, name in (('max_nodes', 'ノード'), ('max_iterations', '反復')) if b['budget'][k])
+              + f' が {b["questions"]} 問' for b in summary['budgets']]
+    return [*lines, '', f'1 問あたりの上限: {"、".join(limits) or "探索した問題なし"}', f'問題 {q["distinct"]}（延べ {q["uses"]}、同じ問題の使い回し {q["reused"]}）']
 
 
 def run_sample(args: argparse.Namespace, policy_dir: Optional[Path]) -> int:
@@ -454,13 +516,19 @@ def run_sample(args: argparse.Namespace, policy_dir: Optional[Path]) -> int:
     M.need(args.resume or not retry, '--retry-timeouts・--retry-errors', '--resume と一緒に使ってください')
     cards, db = open_cards(args.cdb)
     decks = load_decks(args, cards)
-    goals = choose_goals(decks, list(dict.fromkeys(args.stage)))
+    goals = choose_goals(decks, list(dict.fromkeys(args.stage)), cards)
     report = analyse(decks, args, cards)
     resilience = load_resilience(args.resilience, decks, cards)
 
     more, excluded = [F.parse_source(x) for x in args.exclude], {}
     for config in {d.rules.name: d.rules for d in decks}.values():
         excluded[config.name] = F.excluded_hands(config, F.Rules(config, args.cdb, policy_dir), more)
+    first: dict[str, K.DeckConfig] = {}
+    for config in (d.rules for d in decks):
+        other = first.setdefault(config.family, config)
+        different = excluded[other.name][0] ^ excluded[config.name][0]
+        M.need(not different, '--config・--rules', f'{other.name} と {config.name} は同じ系列（{config.family}）なのに、除外する評価手札が {len(different)} 手違います。'
+               '片方の評価手札がもう片方で出るので、比べません（policy と substitutes をそろえてください）')
     dealt = []
     for d, order in zip(decks, aligned(decks)):
         hands, redrawn = deal(order, args.count, args.seed, lambda codes, d=d: F.hand_key(d.rules.family, codes, db.norm), excluded[d.rules.name][0])
@@ -486,10 +554,11 @@ def run_sample(args: argparse.Namespace, policy_dir: Optional[Path]) -> int:
     with S.opened_output(args.out, None if args.resume else run) as out:
         old = read_run(out, run)
         journal = S.Journal(out)
+        own_summary(out)  # 探し始める前に断る
         budget, retry = S.choose_budget(old['budget'], journal, given, retry)
         ctx = S.Context(folder, version, site_cards, budget)
         with journal.writing():
-            left = S.search_all(out, questions, journal, ctx, retry, args.max_questions)
+            left = S.search_all(out, questions, journal, ctx, retry, args.max_questions, summary_files=('summary.json',))
         if left:
             print(f'未処理が {left} 問残っています（--resume で続ける）→ {args.out}')
             return 1
@@ -502,10 +571,14 @@ def run_sample(args: argparse.Namespace, policy_dir: Optional[Path]) -> int:
         for stage, label, qs in asked:
             stages[stage][label] = tally([journal.results[q.id] for q in qs])
         uses = sum(len(qs) for _, _, qs in asked)
-        summary = {'schema': SUMMARY_SCHEMA, 'seed': args.seed, 'count': args.count, 'engine_version': version, 'budget': budget, **report,
+        summary = {'schema': SUMMARY_SCHEMA, 'seed': args.seed, 'count': args.count, 'engine_version': version,
+                   'budgets': used_budgets([journal.results[q.id] for q in questions], f'{out.path}/rows.jsonl'), **report,
                    'stages': stages, 'questions': {'distinct': len(questions), 'uses': uses, 'reused': uses - len(questions)}}
         summary['decks'] = [{**d, 'redrawn_evaluation': x['redrawn_evaluation'], 'resilience': resilience.get(d['label'])} for d, x in zip(report['decks'], dealt)]
-        out.write('summary.json', S.dump(summary).encode(), replace=True)
+        try:
+            out.write('summary.json', S.dump(summary).encode(), replace=own_summary(out))
+        except FileExistsError as e:
+            raise M.InputError(f'{out.path}/summary.json: 途中で作られたファイルがあるので、置き換えません') from e
     print('\n'.join([*exact_text(report), *sample_text(summary)]))
     print(f'詳細: {args.out}/summary.json')
     return 0

@@ -21,7 +21,7 @@ WORK=$W PREFIX=bsim CPUS=2 MEM=3500M scripts/docker/probe_container.sh "$PWD/scr
 |---|---|
 | `--traps` | `default`（既定の 9 種）、`all`（15 種）、`default,impulse,purge` のような並び。知らない名前は断る |
 | `--sort` | 先に比べる項目（`nibiru,droll,single,draws,remaining` の一部か全部）。残りは既定の順で後ろに付く |
-| `--out` | 詳細な JSON。既にあるファイルには書かない。全部の手順を測れたときだけ、書き終えたものを置く（[出力の保護](#出力の保護)） |
+| `--out` | 詳細な JSON。既にあるファイルには書かない。全部の手順を測れたときだけ、書き終えたものを置く（[出力の保護](#出力の保護)）。手順ごとの `deck`（測ったメイン・EX の番号）は、[board-sim-compare-decks.md](board-sim-compare-decks.md) が構築の照合に使う |
 | `--seed` | エンジンの乱数シード（既定 1） |
 
 終了コードは、0 が「全部の手順を測れた」、1 が「再現できない手順がある」（ほかの手順の表は出るが、`--out` は書かない）、2 が入力・出力先の誤り、3 が「エンジンが無い、カードが未収録」。75 は共通リソースガードの拒否で、迂回しない。

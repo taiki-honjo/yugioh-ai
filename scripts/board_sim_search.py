@@ -502,8 +502,9 @@ def write_summary(out: Output, run: dict, questions: list[Question], journal: Jo
     return summary
 
 
-def search_all(out: Output, questions: list[Question], journal: Journal, ctx: Context, retry: list[str], limit: Optional[int]) -> int:
-    """まだ結果が無い問題（と、解き直す問題）を順に探す。残った問題の数を返す。"""
+def search_all(out: Output, questions: list[Question], journal: Journal, ctx: Context, retry: list[str], limit: Optional[int],
+               summary_files: tuple[str, ...] = ('summary.json', 'found.jsonl')) -> int:
+    """まだ結果が無い問題（と、解き直す問題）を順に探す。残った問題の数を返す。summary_files は、呼んだコマンドが作る集計（探し始める前に消す）。"""
     for q in questions:
         if (row := journal.results.get(q.id)) and row['status'] == 'found':
             check_found(out, q, row, ctx)
@@ -514,7 +515,7 @@ def search_all(out: Output, questions: list[Question], journal: Journal, ctx: Co
 
     has_retry = retry and not journal.round and any(q.id not in journal.results or journal.results[q.id]['status'] in retry for q in questions)
     if has_retry or any(q.id not in journal.results or (journal.results[q.id]['status'] in retry and q.id not in journal.fresh) for q in questions):
-        out.remove('summary.json', 'found.jsonl')  # 途中で止まったときに、古い集計を完了と取り違えないようにする（retry を書く前に消す）
+        out.remove(*summary_files)  # 途中で止まったときに、古い集計を完了と取り違えないようにする（retry を書く前に消す）
     if has_retry:
         journal.append({'type': 'retry', 'statuses': retry, 'budget': ctx.budget})
     todo = [q for q in questions if q.id not in journal.results or (journal.results[q.id]['status'] in retry and q.id not in journal.fresh)]

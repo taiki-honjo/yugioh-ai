@@ -573,7 +573,8 @@ def compare(loaded: list[tuple[dict, dict]], traps: list[str], keys: list[str], 
     routes = []
     for n, (head, data) in enumerate(loaded, 1):
         print(f'[board-sim-compare] {n}/{len(loaded)} {head["label"]}', file=sys.stderr, flush=True)
-        names = {'hand': [cards.name(c['code']) for c in data['hand']], 'goal': {g: [cards.name(c['code']) for c in data['goal'][g]] for g in D.GROUPS}}
+        names = {'hand': [cards.name(c['code']) for c in data['hand']], 'goal': {g: [cards.name(c['code']) for c in data['goal'][g]] for g in D.GROUPS},
+                 'deck': {k: [c['code'] for c in data['deck'][k]] for k in ('main', 'extra')}}  # どの構築で測ったか（board_sim_compare_decks.py が照合する）
         routes.append({**head, **names, **measure(data, traps, hand_traps, cards, lambda fixture, batch, data=data: run(data, fixture, batch))})
     return {'schema': SCHEMA, 'seed': seed, 'traps': traps, 'batches': batches(traps), 'sort': keys, 'routes': rank(routes, keys)}
 
