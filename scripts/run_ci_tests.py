@@ -27,6 +27,7 @@ MAIN_TREE = 'メイン作業ツリーの絶対パスか未追跡の experiments/
 # モジュール -> {CI で動かさない「クラス」または「クラス.テスト」: 理由}
 SUITE: dict[str, dict[str, str]] = {
     'test_board_sim_decode': {},
+    'test_board_sim_reproduce': {},
     'test_ckpt_verify_pack': {'Verify': JAX},
     'test_disruption_audit': {'RealDataTest': '未追跡のカード DB と対局記録が必要'},
     'test_git_pre_commit_check': {},
