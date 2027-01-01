@@ -38,7 +38,7 @@ import board_sim_decode as D  # noqa: E402
 import board_sim_reproduce as M  # noqa: E402
 import board_sim_to_demo as T  # noqa: E402
 
-DRAW_SCHEMA, RUN_SCHEMA = 'board-sim-collect-draw/1', 'board-sim-collect-play/1'
+DRAW_SCHEMA, RUN_SCHEMA = 'board-sim-collect-draw/2', 'board-sim-collect-play/2'
 SUMMARY_SCHEMA, HAND_SCHEMA, QUESTION_SCHEMA = 'board-sim-collect-summary/1', 'board-sim-collect-hand/1', 'board-sim-question/1'
 HAND_SIZE, MAIN_SIZE, EXTRA_SIZE = 5, 40, 15
 EXTRA_ORDERS = 3         # 初回で未達だった手札だけ、山札順を変えて打ち直す回数
@@ -118,6 +118,27 @@ def check_recipe(config: K.DeckConfig, main: list[int], extra: list[int], where:
         have, want = Counter(map(norm, codes)), Counter({norm(c): n for c, n in recipe.items()})
         if have != want:
             fail(where, f'{label}が {config.name} の構築と違います（多い: {dict(have - want)}、足りない: {dict(want - have)}）')
+
+
+def read_deck(path: Path, cards: D.Cards) -> tuple[list[int], list[int]]:
+    """.ydk を読む。エンジン（ygopro.h の read_decks）は数字だけの行しかカードと認めないので、同じ読み方をしても同じ中身になるものだけを通す。"""
+    deck = T.read_ydk(path, cards)
+    parts: list[list[int]] = [[], [], []]  # メイン・EX・サイド
+    now = 0
+    data = path.read_bytes()
+    for n, line in enumerate((data[:-1] if data.endswith(b'\n') else data).split(b'\n'), 1):
+        if now < 2 and b'side' in line:
+            now = 2
+        elif now == 0 and b'extra' in line:
+            now = 1
+        elif not line:
+            fail(path, f'{n} 行目が空行です（エンジンが読み込みに失敗します）')
+        elif line.isdigit():
+            parts[now].append(int(line))
+    for label, mine, native in zip(('メイン', 'EX'), deck, parts):
+        if mine != native:
+            fail(path, f'エンジンが読む{label}と食い違います（{len(mine)} 枚のうち、エンジンが読むのは {len(native)} 枚）。カードの行の前後の空白、CRLF の改行、見出しの書き方を確認してください')
+    return deck
 
 
 # --- 評価手札・学習済み手札の読み取り ---
@@ -263,6 +284,24 @@ def collect_keys(sources: list[tuple[K.Source, str]], family: str, db: Any) -> t
     return keys, used
 
 
+def excluded_hands(config: K.DeckConfig, rules: Rules, more: list[K.Source]) -> tuple[set[str], list[dict]]:
+    """打たせてはいけない手札: policy に登録されたすべての評価セットと、--exclude。"""
+    return collect_keys([*evaluation_sources(config, rules.policy), *((s, '--exclude') for s in more)], config.family, rules.db)
+
+
+def check_evaluation(draw: dict, config: K.DeckConfig, rules: Rules, where: Any) -> None:
+    """draw の後で評価手札が変わっていないこと。変わっていれば、いまの評価手札を打ってしまうおそれがあるので止める。"""
+    try:
+        recorded, more = draw['evaluation']['sha256'], [K.Source(**s) for s in draw['evaluation']['exclude']]
+    except (KeyError, TypeError) as e:
+        raise M.InputError(f'{where}: 評価手札の除外の記録が読めません: {e!r}') from e
+    excluded, _ = excluded_hands(config, rules, more)
+    if sha(sorted(excluded)) != recorded:
+        fail(where, '評価手札（登録された評価セットか --exclude）が draw のときと違います。draw からやり直してください')
+    if bad := [h['hand_id'] for h in draw['hands'] if h['key'] in excluded]:
+        fail(where, f'評価手札が混ざっています: 手札 {bad[:5]}')
+
+
 # --- draw ---
 
 def draw_hands(main: list[int], count: int, seed: int, excluded: set[str], key: Callable[[list[int]], str]) -> tuple[list[dict], dict]:
@@ -297,16 +336,18 @@ def run_draw(args: argparse.Namespace, policy_dir: Optional[Path]) -> int:
         fail('--count', '1 以上を指定してください')
     rules = Rules(config, args.cdb, policy_dir)
     ydk = args.ydk or find_asset(config.ydk)
-    main, extra = T.read_ydk(ydk, rules.cards)
+    main, extra = read_deck(ydk, rules.cards)
     check_recipe(config, main, extra, ydk, rules.db.norm)
-    excluded, evaluation = collect_keys([*evaluation_sources(config, rules.policy), *((parse_source(x), '--exclude') for x in args.exclude)], config.family, rules.db)
+    more = [parse_source(x) for x in args.exclude]
+    excluded, evaluation = excluded_hands(config, rules, more)
     learned, learned_from = collect_keys([(s, 'learned') for s in config.learned], config.family, rules.db)
     hands, counts = draw_hands(main, args.count, args.seed, excluded, lambda h: hand_key(config.family, h, rules.db.norm))
     rows = [{'hand_id': i, **h, 'names': rules.names(h['codes']), 'learned': h['key'] in learned,
              'starter': config.has_starter(frozenset(map(rules.db.norm, h['codes']))),
              'order_seeds': [order_seed(h['key'], args.seed, n) for n in range(1 + EXTRA_ORDERS)]} for i, h in enumerate(hands, 1)]
     data = {'schema': DRAW_SCHEMA, 'config': config.name, 'deck': deck_info(config, main, extra, ydk), 'seed': args.seed, 'count': args.count, 'counts': counts,
-            'evaluation': {'sha256': sha(sorted(excluded)), 'distinct_hands': len(excluded), 'sources': evaluation},
+            'evaluation': {'sha256': sha(sorted(excluded)), 'distinct_hands': len(excluded), 'sources': evaluation,
+                           'exclude': [s._asdict() for s in more]},
             'learned': {'model': config.model, 'sha256': sha(sorted(learned)), 'distinct_hands': len(learned), 'sources': learned_from},
             'policy_sha256': rules.policy.files, 'hands': rows}
     with T.staged(out, folder=False) as tmp:
@@ -360,8 +401,8 @@ def backrow_space(board: dict) -> int:
     return 5 - sum(7 <= c['zone'] <= 11 for c in board['field'])
 
 
-def evaluate(config: K.DeckConfig, rules: Rules, hand: dict, row: dict) -> dict:
-    """1 局の結果を、サイトの目標と実戦での判定に分けて調べ、区分を決める。"""
+def evaluate(config: K.DeckConfig, rules: Rules, hand: dict, row: dict, learned_matches: bool) -> dict:
+    """1 局の結果を、サイトの目標と実戦での判定に分けて調べ、区分を決める。learned_matches: 手札の learned が、打ったモデルの学習手札か。"""
     if row['error']:
         return {'outcome': 'engine_error', 'error': row['error'], 'site_goals': {}, 'checks': {}, 'violations': [], 'missing': []}
     board, acts = row['board'], row['acts']
@@ -382,7 +423,7 @@ def evaluate(config: K.DeckConfig, rules: Rules, hand: dict, row: dict) -> dict:
         outcome = SUCCESS
     elif not config.has_starter(frozenset(map(rules.db.norm, hand['codes']))):
         outcome = 'no_starter'
-    elif hand['learned']:
+    elif learned_matches and hand['learned']:
         outcome = 'learned_hand'
     else:
         outcome = 'full_unreached' if goals[core] else 'core_unreached'
@@ -404,8 +445,19 @@ def make_fixture(hand: list[int], main: list[int], extra: list[int], seed: int) 
     return rows
 
 
-def own_cards(snapshot: dict, location: int) -> list[int]:
-    return [int(c['code']) for c in snapshot['cards'] if c['controller'] == 0 and c['location'] == location]
+def check_deal(session: Any, snapshot: dict, fixture: list[list[int]]) -> None:
+    """両席の手札・EX の中身と、山札の枚数が固定初手どおりか。山札の中身はエンジンが出さないが、作れなかったカードは枚数に出る。"""
+    decks = session.deck_counts()
+    for player, seat in enumerate(('先攻', '相手')):
+        def want(place: int) -> Counter:
+            return Counter(r[0] for r in fixture if r[1] == player and r[3] == place)
+
+        for label, place in (('手札', M.HAND), ('EXデッキ', M.EXTRA)):
+            have = Counter(int(c['code']) for c in snapshot['cards'] if c['controller'] == player and c['location'] == place)
+            if have != want(place):
+                raise EpisodeError('wrong_deal', f'{seat}の{label}が固定初手と違います（多い: {dict(have - want(place))}、足りない: {dict(want(place) - have)}）')
+        if decks[player] != want(M.DECK).total():
+            raise EpisodeError('wrong_deal', f'{seat}の山札が {want(M.DECK).total()} 枚ではありません: {decks[player]} 枚')
 
 
 def own_board(snapshot: dict) -> dict:
@@ -436,10 +488,7 @@ def play_turn(session: Any, fixture: list[list[int]], seed: int) -> dict:
     try:
         session.open(fixture, seed)
         s = session.snapshot()
-        for label, location in (('手札', M.HAND), ('EXデッキ', M.EXTRA)):
-            want = [r[0] for r in fixture if r[1] == 0 and r[3] == location]
-            if Counter(own_cards(s, location)) != Counter(want):
-                raise EpisodeError('wrong_deal', f'{label}が固定初手と違います: {own_cards(s, location)}')
+        check_deal(session, s, fixture)
         while not (s['turn_count'] >= 2 or s['turn_player'] == 1 and s['chain_size'] == 0):
             if decisions >= M.MAX_STEPS:
                 raise EpisodeError('step_limit', f'{M.MAX_STEPS} 手を超えても 1 ターン目が終わりません')
@@ -460,13 +509,13 @@ def play_turn(session: Any, fixture: list[list[int]], seed: int) -> dict:
         error = {'kind': 'out_of_memory', 'detail': repr(e)}
     except Exception as e:  # noqa: BLE001 - エンジン・モデルの例外はすべて、盤面未達と分けて記録する
         error = {'kind': 'exception', 'detail': repr(e)[:800]}
-    if n := session.lua_errors() - lua:
-        error = {'kind': 'lua_error', 'detail': f'カードスクリプトのエラーが {n} 件' + (f'（{error["kind"]}: {error["detail"]}）' if error else '')}
     fatal = error is not None and error['kind'] in ('out_of_memory', 'wrong_deal')
+    if n := session.lua_errors() - lua:  # 先に起きたエラーの種類は残し、件数だけを添える
+        error = {**(error or {'kind': 'lua_error', 'detail': f'カードスクリプトのエラーが {n} 件'}), 'lua_errors': n}
     try:
         session.close()
     except Exception as e:  # noqa: BLE001
-        error, fatal = {'kind': 'release_failed', 'detail': repr(e)[:800]}, True
+        error, fatal = {'kind': 'release_failed', 'detail': repr(e)[:800], **({'before': error} if error else {})}, True
     return {'error': error, 'board': None if error else board, 'acts': acts, 'decisions': decisions, 'fatal': fatal}
 
 
@@ -536,7 +585,7 @@ def locked(folder: Path) -> Iterator[None]:
 def check_engine_deck(deck: dict, folder: Path, rules: Rules) -> None:
     """ENGINE_DECKS の取り違えを防ぐ。並び順まで draw のときと同じでなければ止める。"""
     path = folder / f'{deck["name"]}.ydk'
-    have = T.read_ydk(path, rules.cards)
+    have = read_deck(path, rules.cards)
     for label, a, b in (('メイン', have[0], deck['main']), ('EX', have[1], deck['extra'])):
         if a != b:
             fail(path, f'エンジンが読む{label}が、draw のときのデッキと違います（ENGINE_DECKS を確認してください。エンジンだけ: {dict(Counter(a) - Counter(b))}、draw だけ: {dict(Counter(b) - Counter(a))}）')
@@ -570,6 +619,7 @@ def needs_more(first: dict) -> bool:
 def run_play(args: argparse.Namespace, policy_dir: Optional[Path], open_session: Optional[Callable]) -> int:
     draw_path, out = args.draw.resolve(), args.out.resolve()
     draw, config, rules = load_draw(draw_path, lambda c: Rules(c, args.cdb, policy_dir))
+    check_evaluation(draw, config, rules, draw_path)
     if args.resume:
         if not (out / 'run.json').is_file():
             fail(out, '続きから始める play の出力ではありません')
@@ -580,11 +630,13 @@ def run_play(args: argparse.Namespace, policy_dir: Optional[Path], open_session:
         check_engine_deck(draw['deck'], T.verify_module('gate', D.REPO / 'scripts/verify').MOUNTED_DECKS, rules)  # 重い読み込みの前に調べる
     session = (open_session or ModelSession)(config, model)
     check_engine_deck(draw['deck'], session.decks, rules)  # エンジンが実際に読むフォルダ
+    learned_matches = M.get(M.get(draw, 'learned', str(draw_path)), 'model', str(draw_path)) == config.model and model == find_asset(config.model).resolve()
     run = {'schema': RUN_SCHEMA, 'config': config.name, 'draw_sha256': sha(draw_path), 'orders': 1 + EXTRA_ORDERS, 'opponent': '同じデッキ・パスのみ',
-           'model': session.model, 'model_is_default': model == find_asset(config.model).resolve(), 'engine': session.engine}
+           'model': session.model, 'learned_hands_match_model': learned_matches, 'engine': session.engine,
+           'policy_sha256': rules.policy.files, 'evaluation_sha256': draw['evaluation']['sha256']}
     if args.resume:
         if read_json(out / 'run.json') != run:
-            fail(out, 'draw・モデル・エンジンのどれかが、前回の play と違います（続きにはできません）')
+            fail(out, 'draw・モデル・エンジン・方針（scripts/verify/policy）のどれかが、前回の play と違います（続きにはできません）')
     else:
         with T.staged(out) as tmp:
             (tmp / 'run.json').write_text(json.dumps(run, ensure_ascii=False, indent=1) + '\n', encoding='utf-8')
@@ -595,7 +647,7 @@ def run_play(args: argparse.Namespace, policy_dir: Optional[Path], open_session:
 
     def judge(hand: dict, row: dict) -> dict:
         if id(row) not in judged:
-            judged[id(row)] = evaluate(config, rules, hand, row)
+            judged[id(row)] = evaluate(config, rules, hand, row, learned_matches)
         return judged[id(row)]
 
     with locked(out):
@@ -682,6 +734,12 @@ class ModelSession:
     def snapshot(self) -> dict:
         return self.native.benchmark_snapshot()
 
+    def deck_counts(self) -> tuple[int, int]:
+        """(席 0, 席 1) の山札の枚数。観測の global_ の 8 番目から、手番の側・相手の側の順に 7 か所ずつ（先頭が山札）の枚数が並ぶ。"""
+        row = self.np.asarray(self.obs['global_'])[0]
+        mine, other = int(row[8]), int(row[15])
+        return (mine, other) if int(row[6]) else (other, mine)
+
     def act(self) -> int:
         return int(self.policy.act(self.obs, self.info))
 
@@ -721,7 +779,8 @@ def run_classify(args: argparse.Namespace, policy_dir: Optional[Path]) -> int:
     out = T.output_path(args.out)
     draw, config, rules = load_draw(args.draw, lambda c: Rules(c, args.cdb, policy_dir))
     run = read_json(args.play / 'run.json')
-    if not isinstance(run, dict) or run.get('schema') != RUN_SCHEMA or run.get('draw_sha256') != sha(args.draw) or run.get('config') != config.name:
+    if not isinstance(run, dict) or run.get('schema') != RUN_SCHEMA or run.get('draw_sha256') != sha(args.draw) or run.get('config') != config.name \
+            or not isinstance(run.get('learned_hands_match_model'), bool):
         fail(args.play, 'この draw から作った play の出力ではありません')
     journal = Journal(args.play / 'rows.jsonl')
     known = {(h['key'], n) for h in draw['hands'] for n in range(1 + EXTRA_ORDERS)}
@@ -741,7 +800,7 @@ def run_classify(args: argparse.Namespace, policy_dir: Optional[Path]) -> int:
             if row is None:
                 missing += 1
             else:
-                results[at] = evaluate(config, rules, hand, row)
+                results[at] = evaluate(config, rules, hand, row, run['learned_hands_match_model'])
     if (missing or unfinished) and not args.allow_partial:
         fail(args.play, f'play が終わっていません（未実行 {missing} 局、中断 {unfinished} 局）。--resume で続けるか、途中の集計なら --allow-partial を付けてください')
     rows, retried, recovered = [], 0, 0
@@ -758,7 +817,7 @@ def run_classify(args: argparse.Namespace, policy_dir: Optional[Path]) -> int:
                      'orders': [{'order': n, 'seed': hand['order_seeds'][n], **r} for n, r in orders]})
     summary = {
         'schema': SUMMARY_SCHEMA, 'config': config.name, 'complete': not missing and not unfinished, 'missing_episodes': missing, 'interrupted_episodes': unfinished,
-        'deck': draw['deck'], 'model': {**run['model'], 'learned_hands_match_model': run['model_is_default']}, 'engine': run['engine'],
+        'deck': draw['deck'], 'model': {**run['model'], 'learned_hands_match_model': run['learned_hands_match_model']}, 'engine': run['engine'],
         'evaluation': draw['evaluation'], 'learned': draw['learned'], 'policy_sha256': {'draw': draw['policy_sha256'], 'classify': rules.policy.files},
         'draw': {'sha256': run['draw_sha256'], 'seed': draw['seed'], 'hands': len(draw['hands']), **draw['counts']},
         'category_names': CATEGORIES, 'goals': [{'id': g.id, 'name': g.name} for g in config.goals],

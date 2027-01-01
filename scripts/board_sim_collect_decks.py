@@ -65,7 +65,8 @@ SUPER_THUNDER, FOUR, FIREWALL, HYDRIVE, ZEALANTIS = 15291624, 27519978, 5043010,
 LEVEL10 = frozenset({HAMON, RAVIEL, URIA})
 SACRED_BEASTS_HAND_TRAPS = frozenset({97268402, 94145021, 23434538, 59438930, 14558127, 42141493})
 FACEDOWN = 0xA
-MAIN_ZONES = frozenset(range(5))
+MAIN_ZONES, EXTRA_ZONES = frozenset(range(5)), (5, 6)
+FOUR_ZONE = 2  # メイン3（四花②で出す 2 体の置き場所は、メイン1・2）
 
 
 def sacred_beasts_starter(hand: frozenset[int]) -> bool:
@@ -85,7 +86,9 @@ def four_spent(acts: list[dict]) -> bool:
 
 
 def judge_sacred_beasts(board: dict, acts: list[dict]) -> Judgement:
-    """相手ターンに動ける形かを、1 ターン目終了時の盤面だけから見る（相手ターンを実際に動かして確かめるわけではない）。"""
+    """相手ターンに動ける形かを、1 ターン目終了時の盤面だけから見る（相手ターンを実際に動かして確かめるわけではない）。
+
+    置き場所の条件は、全初手調査（census_hydra.py・census_zeroday.py の evaluate_board）と同じ。"""
     monsters = {c['zone']: c['code'] for c in board['field'] if c['zone'] < 7}
     spells = [c for c in board['field'] if c['zone'] >= 7]
     codes, hand, grave = list(monsters.values()), board['hand'], board['grave']
@@ -96,11 +99,11 @@ def judge_sacred_beasts(board: dict, acts: list[dict]) -> Judgement:
     free = bool(MAIN_ZONES - monsters.keys())
     fusion = gousatsu and free and (ready >= 2 and bool(LEVEL10 & set(grave)) or ready >= 3 and bool(revive))
     checks = {
-        '超雷龍': SUPER_THUNDER in codes,
+        '超雷龍（EXゾーン）': SUPER_THUNDER in [monsters.get(z) for z in EXTRA_ZONES],
         '合殺の伏せ': gousatsu,
         '場のウリア': URIA in codes,
         '相手ターン融合の準備': fusion,
-        '四花繚乱': FOUR in codes,
+        '四花繚乱（メイン3）': monsters.get(FOUR_ZONE) == FOUR,
         'メイン1・2の空き': not {0, 1} & monsters.keys(),
         '四花の蘇生先': {FIREWALL, HYDRIVE} <= set(grave),
         '四花②が未使用': not four_spent(acts),

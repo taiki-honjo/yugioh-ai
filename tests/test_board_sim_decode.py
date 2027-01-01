@@ -476,6 +476,30 @@ class EncodeTest(unittest.TestCase):
             with self.assertRaises(M.ShareError):
                 M.encode_share(self.make(memo=memo))
 
+    def test_bad_types_are_share_errors(self):
+        loop, pair, deep, goal = [], [], [], dict.fromkeys(M.GROUPS, [])
+        loop.append(loop)
+        pair.append([0, pair])
+        for _ in range(5000):
+            deep = [deep]
+        goal['field'] = loop
+        mixed = {**self.make(), 1: 'x'}
+        for bad in (None, [], 'abc', 1, [('main', [1])], mixed, {1: 2, None: 3}):
+            with self.assertRaises(M.ShareError, msg=type(bad)):
+                M.encode_share(bad)
+            with self.assertRaises(M.ShareError):
+                M.share_url(bad)
+        for key in ('main', 'extra', 'hand', 'goal', 'zones', 'route', 'engine_version', 'memo'):
+            for bad in (loop, pair, deep, [deep], {}, {1: 2, 'a': 3}, 1.5, b'x', True, object()):
+                with self.subTest(key, bad=type(bad)), self.assertRaises(M.ShareError):
+                    M.encode_share({**self.make(), key: bad})
+        for bad in (goal, {**dict.fromkeys(M.GROUPS, []), 1: []}, {**dict.fromkeys(M.GROUPS, []), 'grave': None}):
+            with self.assertRaises(M.ShareError):
+                M.encode_share({**self.make(), 'goal': bad})
+        for bad in ([None], [1.5], [{}], [[[1]]], [[-1]], [1 << 31], [1, loop]):
+            with self.assertRaisesRegex(M.ShareError, '手順の'):
+                M.encode_share(self.make(route=bad))
+
     def test_msgpack(self):
         """長さや値の境目でも、読む側と合う。"""
         for v in (0, 127, 128, 255, 256, 65535, 65536, (1 << 32) - 1, 1 << 32, -1, -32, -33, -128, -129, -32768, -32769,

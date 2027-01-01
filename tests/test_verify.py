@@ -427,7 +427,7 @@ class TestBaseline(Base):
     def test_card_db_is_opened_immutable(self):
         with mock.patch.object(P.sqlite3, 'connect', wraps=sqlite3.connect) as m:
             P.CardDB()
-        m.assert_called_once_with(f'file:{P.CDB}?immutable=1', uri=True)
+        m.assert_called_once_with(f'{P.CDB.resolve().as_uri()}?immutable=1', uri=True)
 
 
 class TestItem1(Base):

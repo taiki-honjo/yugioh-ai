@@ -69,6 +69,7 @@ class FakeSession:
 
     def __init__(self, plan, decks, model='m1'):
         self.plan, self.decks, self.model, self.engine = plan, decks, {'id': model}, {'native_sha256': 'n'}
+        self.lua_first = False
         self.opened, self.played, self.closed, self.errors, self.orders = [], [], 0, 0, {}
 
     def open(self, fixture, seed):
@@ -78,15 +79,22 @@ class FakeSession:
         self.opened.append(fixture)
         self.played.append((k, self.orders[k].index(seed)))
         self.turn = 1
-        self.cards = [(c, loc, i, pos) for c, p, _, loc, i, pos in fixture if p == 0]
+        self.cards = [(c, loc, i, pos, p) for c, p, _, loc, i, pos in fixture]
         if self.now == 'wrong_deal':
             self.cards = self.cards[1:]
+        elif isinstance(self.now, tuple):  # (席, 場所): その席のその場所のカードが 1 枚作られない
+            self.cards.remove(next(c for c in self.cards if (c[4], c[1]) == self.now))
 
     def snapshot(self):
         return {'turn_count': self.turn, 'turn_player': self.turn - 1, 'chain_size': 0, 'to_play': 0, 'actions': [{'index': 0, 'act': 'MSet' if self.now == 'mset' else 'Activate', 'code': TRAP_MONSTER}],
-                'cards': [{'code': c, 'controller': 0, 'location': loc, 'sequence': i, 'position': pos} for c, loc, i, pos in self.cards]}
+                'cards': [{'code': c, 'controller': p[0] if p else 0, 'location': loc, 'sequence': i, 'position': pos} for c, loc, i, pos, *p in self.cards if loc != 1]}  # 本物も山札は出さない
+
+    def deck_counts(self):
+        return tuple(sum(c[1] == 1 and c[4] == p for c in self.cards) for p in (0, 1))
 
     def act(self):
+        if self.lua_first:
+            self.errors += 2
         if self.now == 'illegal':
             return 9
         if isinstance(self.now, BaseException):
@@ -179,8 +187,9 @@ class Base(unittest.TestCase):
         self.write('draw.json', data)
         return data
 
-    def play(self, plan, *more, want=0, decks=None, model='m1'):
+    def play(self, plan, *more, want=0, decks=None, model='m1', lua_first=False):
         session = FakeSession(plan if callable(plan) else lambda k, n: plan, decks or self.d / 'decks', model)
+        session.lua_first = lua_first
         data = json.loads((self.d / 'draw.json').read_text(encoding='utf-8'))
         session.orders = {h['key']: h['order_seeds'] for h in data['hands']}
         code, _, self.err = self.run_tool('play', self.d / 'draw.json', '--out', self.d / 'play', *more, session=session)
@@ -313,6 +322,20 @@ class DrawTest(Base):
             self.assertTrue(call.args[0].startswith('file:') and call.args[0].endswith('?immutable=1') and call.kwargs['uri'], call)
 
 
+    def test_cdb_path_is_encoded(self):
+        """? や # を含む場所の cards.cdb も immutable で開き、別名のファイルを作らない。"""
+        for name in ('cards?fixture.cdb', 'cards#1.cdb', 'cards%3f.cdb'):
+            folder = self.d / f'cdb {name}'
+            folder.mkdir()
+            cdb = folder / name
+            cdb.write_bytes(self.cdb.read_bytes())
+            with mock.patch.object(sqlite3, 'connect', wraps=sqlite3.connect) as connect:
+                rules = C.Rules(CONFIG, str(cdb), self.d / 'policy')
+            self.assertEqual((rules.db.name(101), rules.cards.name(101)), ('カード101', 'カード101'))
+            self.assertEqual({c.args[0] for c in connect.call_args_list}, {cdb.resolve().as_uri() + '?immutable=1'})
+            self.assertEqual([p.name for p in folder.iterdir()], [name])
+
+
 class PlayTest(Base):
     def rows(self):
         return [r for r in lines(self.d / 'play/rows.jsonl') if r['type'] == 'result']
@@ -378,6 +401,104 @@ class PlayTest(Base):
         strip = lambda rs: [{k: v for k, v in r.items() if k != 'seconds'} for r in rs]  # noqa: E731
         self.assertEqual(strip(self.rows()), strip(rows))
         self.assertEqual(self.play(plan, '--resume').played, [])
+
+    def test_changed_evaluation_stops(self):
+        """draw の後で評価手札が変わったら、始めるときも続けるときも、1 局も打たずに止まる。"""
+        self.write('more.json', [[101, 101, 103, 104, 106]])
+        self.draw('--exclude', self.d / 'more.json', count=2)
+        plan = lambda k, n: FULL  # noqa: E731
+        self.play(plan, '--max-episodes', 1, want=1)
+        rest = json.loads((self.d / 'draw.json').read_text(encoding='utf-8'))['hands'][1]['codes']
+        for name, changed in (('eval/final.json', {'splits': {'final': [{'hand': [103, 104, 105, 106, 107]}, {'hand': rest}]}}), ('more.json', [[101, 101, 103, 104, 106], rest]),
+                              ('more.json', [[101, 101, 103, 104, 107]])):
+            with self.subTest(name):
+                before = (self.d / name).read_text(encoding='utf-8')
+                self.write(name, changed)
+                self.assertEqual(self.play(plan, '--resume', want=2).played, [])
+                self.assertIn('評価手札', self.err)
+                self.assertEqual(self.play(plan, '--out', self.d / 'fresh', want=2).played, [])
+                self.write(name, before)
+        (self.d / 'more.json').rename(self.d / 'gone.json')
+        self.play(plan, '--resume', want=2)
+        (self.d / 'gone.json').rename(self.d / 'more.json')
+        self.assertEqual(len(self.play(plan, '--resume').played), 1)
+
+    def test_evaluation_hand_in_draw_stops(self):
+        self.hands(H1, (103, 104, 105, 106, 107))
+        self.assertEqual(self.play(FULL, want=2).played, [])
+        self.assertIn('混ざっています: 手札 [2]', self.err)
+
+    def test_changed_policy_stops_resume(self):
+        self.hands(H1, H2)
+        self.play(FULL, '--max-episodes', 1, want=1)
+        run = json.loads((self.d / 'play/run.json').read_text(encoding='utf-8'))
+        self.assertEqual(run['policy_sha256'], {n: C.sha(self.d / 'policy' / n) for n in ('common.json', 'Fake.json')})
+        common = (self.d / 'policy/common.json').read_text(encoding='utf-8')
+        self.write('policy/common.json', {'schema': 1, 'hand_traps': [], 'gpu_tools': []})
+        self.assertEqual(self.play(FULL, '--resume', want=2).played, [])
+        self.assertIn('方針', self.err)
+        self.write('policy/common.json', common)
+        self.assertEqual(len(self.play(FULL, '--resume').played), 1)
+
+    def test_lua_errors_do_not_hide_fatal_ones(self):
+        for plan, kind, want in ((MemoryError(), 'out_of_memory', 1), (RuntimeError('boom'), 'exception', 0), ('illegal', 'illegal_action', 0), (FULL, 'lua_error', 0)):
+            with self.subTest(kind):
+                self.hands(H1, H2)
+                session = self.play(plan, want=want, lua_first=True)
+                self.assertEqual(len(session.played), 1 if want else 2)
+                self.assertEqual({(r['error']['kind'], r['error']['lua_errors']) for r in self.rows()}, {(kind, 2)})
+                (self.d / 'play').rename(self.d / kind)
+        self.hands(H1)
+        self.play('stuck', want=1, lua_first=True)
+        error = self.rows()[0]['error']
+        self.assertEqual((error['kind'], error['before']['lua_errors']), ('release_failed', 2))
+
+    def test_wrong_deal_with_lua_errors_is_fatal(self):
+        """対局を開くときに Lua エラーが増えて、配札も崩れた場合。"""
+        self.hands(H1)
+        fixture = C.make_fixture(list(H1), MAIN, EXTRA, 1)
+        session = FakeSession(lambda k, n: 'wrong_deal', self.d)
+        session.orders = {key(*H1): [1]}
+        counts = iter((0, 3))
+        session.lua_errors = lambda: next(counts)
+        got = C.play_turn(session, fixture, 1)
+        self.assertEqual((got['error']['kind'], got['error']['lua_errors'], got['fatal'], got['board']), ('wrong_deal', 3, True, None))
+
+    def test_deal_is_checked_for_both_seats(self):
+        for player, seat in enumerate(('先攻', '相手')):
+            for place, name in ((1, '山札'), (2, '手札'), (64, 'EX')):
+                with self.subTest(seat=seat, place=name):
+                    self.hands(H1, H2)
+                    self.assertEqual(len(self.play((player, place), want=1).played), 1)
+                    error = self.rows()[0]['error']
+                    self.assertEqual(error['kind'], 'wrong_deal')
+                    self.assertRegex(error['detail'], f'{seat}の{name}')
+                    (self.d / 'play').rename(self.d / f'{player}-{place}')
+
+    def test_deck_counts_follow_the_side_to_play(self):
+        session = object.__new__(C.ModelSession)
+        session.np = SimpleNamespace(asarray=lambda x: x)
+        for first, want in ((1, (35, 34)), (0, (34, 35))):  # 6 番目は、手番の側が席 0 か
+            row = [0] * 23
+            row[6], row[8], row[15] = first, 35, 34
+            session.obs = {'global_': [row]}
+            self.assertEqual(session.deck_counts(), want)
+
+    def test_ydk_must_read_the_same_in_the_engine(self):
+        """エンジンは数字だけの行しかカードと認めない。Python の読み方では合う .ydk も、食い違うなら止める。"""
+        self.hands(H1)
+        good = (self.d / 'decks/Fake.ydk').read_text(encoding='utf-8')
+        for name, bad in (('EX の末尾の空白', good.replace('215\n', '215 \n')), ('メインの先頭の空白', good.replace('\n114\n', '\n\t114\n')), ('CRLF', good.replace('\n', '\r\n')),
+                          ('空行', good.replace('#extra', '\n#extra')), ('サイドの後の空行', good + '\n'), ('見出しに見えるコメント', good.replace('#main\n', '#main\n#no side deck\n'))):
+            with self.subTest(name):
+                self.write('engine/Fake.ydk', '').write_bytes(bad.encode())
+                self.assertEqual(self.play(FULL, decks=self.d / 'engine', want=2).played, [])
+                self.assertIn('エンジンが', self.err)
+                self.assertFalse((self.d / 'play').exists())
+                self.draw('--ydk', self.d / 'engine/Fake.ydk', name='bad.json', want=2)
+        for ok in ('#created by someone\n' + good, good.rstrip('\n'), good + '999\n'):
+            self.write('engine/Fake.ydk', ok)
+            self.assertEqual(C.read_deck(self.d / 'engine/Fake.ydk', C.Rules(CONFIG, str(self.cdb), self.d / 'policy').cards), (MAIN, EXTRA))
 
     def test_killed_episode(self):
         self.hands(H1, H2)
@@ -471,6 +592,21 @@ class ClassifyTest(Base):
         # サイトの目標は満たしても、実戦の条件（罠の伏せ）が足りなければ成功にしない
         last = rows[-1]['orders'][0]
         self.assertEqual((last['site_goals'], last['checks'], last['missing']), ({'core': True, 'full': True}, {'罠を伏せた': False}, ['実戦 罠を伏せた']))
+
+    def test_learned_hand_needs_the_matching_model(self):
+        learned = (101, 104, 105, 106, 107)
+        for name, more, want in (('default', (), 'learned_hand'), ('other', ('--model', self.d / 'other-model'), 'full_unreached')):
+            self.hands(learned, learned=(learned,))
+            self.play(HALF, *more)
+            summary, rows, _ = self.classify(out=name)
+            self.assertEqual((rows[0]['category'], rows[0]['learned'], summary['model']['learned_hands_match_model']), (want, True, not more))
+            self.assertEqual(summary['first_pass']['categories']['learned_hand'], int(not more))
+            (self.d / 'play').rename(self.d / f'play-{name}')
+        # 設定の既定モデルを変えたら、前の draw の learned はもう対応しない
+        self.hands(learned, learned=(learned,))
+        with mock.patch.dict(K.CONFIGS, {'fake': dataclasses.replace(CONFIG, model='new-model')}):
+            self.play(HALF)
+            self.assertEqual(self.classify(out='changed')[1][0]['category'], 'full_unreached')
 
     def test_unset_trap_needs_a_zone(self):
         self.hands(H1)
@@ -597,26 +733,39 @@ class SacredBeastsTest(unittest.TestCase):
             self.assertEqual(K.sacred_beasts_starter(frozenset(hand)), want, hand)
 
     def judge(self, acts=(), **over):
-        field = [(K.SUPER_THUNDER, 5, 1), (K.URIA, 2, 1), (K.FOUR, 3, 1), (K.GOUSATSU, 7, 10)]
+        field = [(K.SUPER_THUNDER, 5, 1), (K.URIA, 3, 1), (K.FOUR, 2, 1), (K.GOUSATSU, 7, 10)]
         b = {'field': over.pop('field', field), 'hand': [K.RAVIEL], 'grave': [K.FIREWALL, K.HYDRIVE, K.HAMON], 'removed': [], **over}
         b['field'] = [dict(zip(('code', 'zone', 'position'), c)) for c in b['field']]
         got = K.judge_sacred_beasts(b, list(acts))
         return {name for name, ok in got.checks.items() if not ok}, got.violations
 
     def test_judge(self):
-        field = [(K.SUPER_THUNDER, 5, 1), (K.URIA, 2, 1), (K.FOUR, 3, 1)]
+        field = [(K.SUPER_THUNDER, 5, 1), (K.URIA, 3, 1), (K.FOUR, 2, 1)]
         self.assertEqual(self.judge(), (set(), []))
         self.assertEqual(self.judge(field=[*field, (K.GOUSATSU, 7, 5)])[0], {'合殺の伏せ', '相手ターン融合の準備'})  # 表側の合殺は数えない
         self.assertEqual(self.judge(hand=[])[0], {'相手ターン融合の準備'})
         self.assertEqual(self.judge(hand=[K.RAVIEL, K.HAMON], grave=[K.FIREWALL, K.HYDRIVE])[0], set())
         self.assertEqual(self.judge(grave=[K.HAMON, K.FIREWALL])[0], {'四花の蘇生先'})
-        self.assertEqual(self.judge(field=[(K.SUPER_THUNDER, 0, 1), *field[1:], (K.GOUSATSU, 7, 10)])[0], {'メイン1・2の空き'})
-        self.assertEqual(self.judge(field=[(K.SUPER_THUNDER, 5, 1), (K.FOUR, 3, 1), (K.GOUSATSU, 7, 10)])[0], {'場のウリア', '相手ターン融合の準備'})
+        self.assertEqual(self.judge(field=[(K.SUPER_THUNDER, 0, 1), *field[1:], (K.GOUSATSU, 7, 10)])[0], {'メイン1・2の空き', '超雷龍（EXゾーン）'})
+        self.assertEqual(self.judge(field=[(K.SUPER_THUNDER, 5, 1), (K.FOUR, 2, 1), (K.GOUSATSU, 7, 10)])[0], {'場のウリア', '相手ターン融合の準備'})
         used, again = {'act': 'Activate', 'code': K.FOUR}, {'act': 'SpSummon', 'code': K.FOUR}
         self.assertEqual(self.judge([again, used])[0], {'四花②が未使用'})
         self.assertEqual(self.judge([again, used, again])[0], set())
         violations = self.judge(field=[*field, (K.GOUSATSU, 7, 10), (14558127, 4, 8)])[1]
         self.assertRegex(violations[0], '手札誘発のモンスターを場に残した.*14558127')
+
+    def test_placement(self):
+        """置き場所は実戦判定だけが見る。サイトの目標（カードがそろったか）は、場所によらず満たす。"""
+        cards = D.Cards()
+        rules = SimpleNamespace(cards=cards, db=SimpleNamespace(norm=lambda c: c), policy=SimpleNamespace(hand_traps=()), must_set=lambda c: False)
+        hand = {'codes': [K.HAMON, K.SOUL, K.BOLT, K.MARTYR, K.LIBERATION], 'learned': False}
+        for thunder, four, missing in ((5, 2, []), (6, 2, []), (2, 6, ['実戦 超雷龍（EXゾーン）', '実戦 四花繚乱（メイン3）']), (4, 2, ['実戦 超雷龍（EXゾーン）']), (5, 4, ['実戦 四花繚乱（メイン3）'])):
+            field = [(K.SUPER_THUNDER, thunder, 1), (K.URIA, 3, 1), (K.FOUR, four, 1), (K.GOUSATSU, 7, 10)]
+            b = {'field': [dict(zip(('code', 'zone', 'position'), c)) for c in field], 'hand': [K.RAVIEL], 'grave': [K.FIREWALL, K.HYDRIVE, K.HAMON], 'removed': []}
+            for config in (self.HYDRA, self.ZERO_DAY):
+                got = C.evaluate(config, rules, hand, {'error': None, 'board': b, 'acts': []}, True)
+                self.assertEqual((got['outcome'], got['missing']), ('full_unreached' if missing else 'success', missing), (config.name, thunder, four))
+                self.assertEqual(got['site_goals'], {'core': True, 'core-four': True, 'full': True})
 
     def test_common_code_has_no_deck_knowledge(self):
         """三幻魔固有の条件は、設定の側だけに置く。"""

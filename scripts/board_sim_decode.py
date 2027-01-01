@@ -221,6 +221,22 @@ def is_codes(value: Any) -> bool:
     return isinstance(value, list) and all(is_int(v) and v >= 0 for v in value)
 
 
+def check_zones(zones: Any, field: list[int]) -> None:
+    if zones is not None and (not is_codes(zones) or len(zones) != len(field) or len(set(zones)) != len(zones) or any(z > 12 for z in zones)):
+        raise ShareError('目標盤面のゾーン指定が、フィールドのカードと 1 対 1 に対応していません')
+
+
+def check_route(route: Any) -> None:
+    """要素は整数かバイト列（整数の配列）だけで、それより深い入れ子や循環は通らない。値は repr しない（深い入れ子で落ちる）。"""
+    if route is None:
+        return
+    if not isinstance(route, list):
+        raise ShareError('要素 7（手順）が配列ではありません')
+    for i, r in enumerate(route):
+        if not (is_int(r) and -2**31 <= r < 2**31) and not (is_codes(r) and all(v < 256 for v in r)):
+            raise ShareError(f'手順の {i} 番目が、32 ビットの整数でもバイト列でもありません（{type(r).__name__}）')
+
+
 def decode_share(source: str) -> dict:
     """共有データを検査して辞書にする。形式が少しでも違えば ShareError。"""
     data = unwrap(extract_data(source))
@@ -239,14 +255,8 @@ def decode_share(source: str) -> dict:
     if not isinstance(goal, list) or len(goal) not in (4, 5) or not all(is_codes(g) for g in goal):
         raise ShareError('要素 6（目標盤面）が 4〜5 個の整数配列ではありません')
     zones = goal[4] if len(goal) == 5 else None
-    if zones is not None and (len(zones) != len(goal[0]) or len(set(zones)) != len(zones) or any(z > 12 for z in zones)):
-        raise ShareError('目標盤面のゾーン指定が、フィールドのカードと 1 対 1 に対応していません')
-    if route is not None:
-        if not isinstance(route, list):
-            raise ShareError('要素 7（手順）が配列ではありません')
-        for i, r in enumerate(route):
-            if not (is_int(r) and -2**31 <= r < 2**31) and not (is_codes(r) and all(v < 256 for v in r)):
-                raise ShareError(f'手順の {i} 番目が、整数でもバイト列でもありません: {r!r}')
+    check_zones(zones, goal[0])
+    check_route(route)
     return {'engine_version': engine, 'memo': memo, 'main': main, 'extra': extra, 'hand': hand,
             'goal': dict(zip(GROUPS, goal)), 'zones': zones, 'route': route}
 
@@ -289,6 +299,8 @@ def encode_share(share: dict, canonical: Callable[[int], int] = lambda code: cod
 
     カードの並び・重複・ゾーンの指定はそのまま書く。サイトで解けない問題（上限を超えるデッキ、デッキに無い初手や目標、空の目標）は
     ShareError。canonical はイラスト違いを同じカードとして数えるための関数（既定は番号どおり）。"""
+    if not isinstance(share, dict) or not all(isinstance(k, str) for k in share):
+        raise ShareError('共有データが、項目名を文字列で書いた辞書ではありません')
     unknown = share.keys() - {'engine_version', 'memo', 'main', 'extra', 'hand', 'goal', 'zones', 'route'}
     if unknown or not {'main', 'extra', 'hand', 'goal'} <= share.keys():
         raise ShareError(f'共有データの項目が違います: {sorted(share)}')
@@ -298,6 +310,8 @@ def encode_share(share: dict, canonical: Callable[[int], int] = lambda code: cod
     for label, codes in (('メイン', main), ('EX', extra), ('初手', hand), *((f'目標盤面の{GROUP_NAMES[g]}', goal[g]) for g in GROUPS)):
         if not is_codes(codes) or not all(map(is_u32, codes)) or 0 in codes:
             raise ShareError(f'{label}が、1 以上のカード番号の配列ではありません')
+    check_zones(zones, goal['field'])
+    check_route(share.get('route'))
     if not 1 <= len(main) <= MAX_MAIN:
         raise ShareError(f'メインデッキが 1〜{MAX_MAIN} 枚ではありません: {len(main)} 枚')
     if len(extra) > MAX_EXTRA:
@@ -315,12 +329,14 @@ def encode_share(share: dict, canonical: Callable[[int], int] = lambda code: cod
             raise ShareError(f'{label}: {sorted(over)}')
     version, memo, route = share.get('engine_version', LATEST_ENGINE), share.get('memo', ''), share.get('route')
     if not isinstance(version, str) or not re.fullmatch(r'[0-9]{8}-[0-9a-f]{8}', version, re.ASCII):
-        raise ShareError(f'エンジンの版の書き方が未知です: {version!r:.80}')
+        raise ShareError(f'エンジンの版の書き方が未知です: {repr(version[:80]) if isinstance(version, str) else type(version).__name__}')
+    if not isinstance(memo, str):
+        raise ShareError(f'予備の文字列が文字列ではありません（{type(memo).__name__}）')
     raw = pack_msgpack([FORMAT_VERSION, version, memo, main, extra, hand,
                         [*(goal[g] for g in GROUPS), *([zones] if zones is not None else [])], route])
     deflater = zlib.compressobj(9, zlib.DEFLATED, -15)
     data = base64.urlsafe_b64encode(deflater.compress(raw) + deflater.flush()).decode().rstrip('=')
-    # ゾーンと手順の検査は読む側に任せ、書いたものが同じ内容に戻ることも一緒に確かめる
+    # 書いたものが同じ内容に戻ることを確かめる
     want = {'engine_version': version, 'memo': memo, 'main': main, 'extra': extra, 'hand': hand, 'goal': goal, 'zones': zones, 'route': route}
     if decode_share(data) != want:
         raise ShareError('書き出した共有データが、元の内容に戻りません')
