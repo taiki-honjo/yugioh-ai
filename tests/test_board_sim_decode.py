@@ -1,15 +1,22 @@
 """Tests for scripts/board_sim_decode.py（盤面シミュレーターの共有 URL の復元）。標準ライブラリだけで動き、通信・Node.js・cards.cdb は使わない。"""
 import base64
 import contextlib
+import email.message
+import hashlib
 import io
 import json
+import os
 from pathlib import Path
+import re
 import sqlite3
 import struct
+import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
+import urllib.request
 import zlib
 
 REPO = Path(__file__).resolve().parents[1]
@@ -215,7 +222,8 @@ class ShareTest(unittest.TestCase):
             M.decode_share(encode(share(version=True)))
 
     def test_broken_wrapping(self):
-        for text in ('', 'https://yazirusis.com/yugioh_board_sim/index.html', 'https://x/?q=1', 'd=', 'd=a&d=b', '!!!', 'あ', 'AAAAA',
+        for text in ('', 'https://yazirusis.com/yugioh_board_sim/index.html', 'https://x/?q=1', 'd=', 'd=a&d=b', '!!!', f'https://example.test/?{SAMPLE}', f'http://example.test/?{SAMPLE}==',
+                     f'?{SAMPLE}', f'https://example.test/{SAMPLE}', f'https://example.test/?x=1#d={SAMPLE}', 'あ', 'AAAAA',
                      SAMPLE[:100], encode(share(), b'zz')):
             with self.assertRaises(M.ShareError, msg=text[:30]):
                 M.decode_share(text)
@@ -236,9 +244,31 @@ class PromptTest(unittest.TestCase):
             self.assertEqual((got['type'], got['card']['code']), (kind, code))
         self.assertEqual(self.ask(raw, 5)['card'], {'code': 5, 'controller': 0, 'location': 'mzone', 'sequence': 6, 'description': 81})
         self.assertEqual([self.ask(raw, r)['type'] for r in (6, 7)], ['to_battle_phase', 'end_turn'])
-        for bad in (65536, 2, 9, -1, [1, 0]):
+        for bad in (65536, 2, 8, 9, -1, [1, 0]):  # 8（手札のシャッフル）は、この問い合わせでは選べない
             with self.assertRaises(M.RouteError, msg=bad):
                 self.ask(raw, bad)
+        flags = M.parse_prompt(raw)
+        self.assertEqual([flags[k] for k in ('can_battle_phase', 'can_end_turn', 'can_shuffle_hand')], [True, True, False])
+        with self.assertRaisesRegex(M.RouteError, '途中で切れて'):
+            M.parse_prompt(raw[:-1])
+
+    def test_battle(self):
+        raw = (b'\x0a\0' + b'\x01' + card(5, 8, 5, u32(81)) + b'\x02' + card(6, 4, 0, b'\0') + card(7, 4, 5, b'\x01') + b'\x01\0')
+        prompt = M.parse_prompt(raw)
+        effect = {'code': 5, 'controller': 0, 'location': 'szone', 'sequence': 5, 'description': 81}
+        attackers = [{'code': 6, 'controller': 0, 'location': 'mzone', 'sequence': 0, 'direct_attack': False},
+                     {'code': 7, 'controller': 0, 'location': 'mzone', 'sequence': 5, 'direct_attack': True}]
+        self.assertEqual(prompt, {'kind': 'battle', 'message': 10, 'player': 0, 'can_main_phase_2': True, 'can_end_turn': False, 'actions': [
+            {'command': 'activate', 'card': effect, 'response': 0}, {'command': 'attack', 'card': attackers[0], 'response': 1},
+            {'command': 'attack', 'card': attackers[1], 'response': 65537}]})
+        for response, want in ((0, {'type': 'activate', 'card': effect}), (65537, {'type': 'attack', 'card': attackers[1]}),
+                               (2, {'type': 'to_main_phase_2'})):
+            self.assertEqual(M.interpret(prompt, response), want)
+        for bad in (3, 65536, 131073, 4, -1, [1, 0]):  # 3（ターン終了）は、この問い合わせでは選べない
+            with self.assertRaises(M.RouteError, msg=bad):
+                M.interpret(prompt, bad)
+        cards = M.Cards(None, [(7, 0, 33, '攻撃役', 1)])
+        self.assertEqual(M.head_title(M.interpret(prompt, 65537), prompt, {}, cards), '攻撃役で攻撃')
 
     def test_chain(self):
         raw = b'\x10\0\x01\0' + u32(0, 0) + b'\0\x01' + card(7, 16, 4, b'\0') + u32(113)
@@ -278,9 +308,28 @@ class PromptTest(unittest.TestCase):
             place = self.ask(raw, response)['places'][0]
             self.assertEqual((place['location'], place['zone']), (location, zone))
         self.assertEqual(len(self.ask(b'\x18\0\x02' + u32(0), [1, 4, 0, 1, 8, 2])['places']), 2)
-        for bad in ([0, 4], [0, 2, 0], [0, 4, 7], [2, 4, 0], [0, 4, 0, 0, 4, 1], 3):
+        for bad in ([0, 4], [0, 2, 0], [0, 4, 7], [0, 8, 6], [0, 8, 7], [2, 4, 0], [0, 4, 0, 0, 4, 1], 3):
             with self.assertRaises(M.RouteError, msg=bad):
                 self.ask(raw, bad)
+
+    def test_place_mask(self):
+        # 選べるのは、問い合わせを受けた側（プレイヤー 1）のモンスター 2 と、相手側（プレイヤー 0）のフィールドだけ
+        mask = 0xffffffff & ~(1 << 2) & ~(1 << (16 + 13))
+        for message in (18, 24):
+            prompt = M.parse_prompt(bytes([message, 1, 1]) + u32(mask))
+            self.assertEqual(prompt['unavailable_mask'], mask)
+            self.assertEqual(prompt['places'], [{'controller': 1, 'location': 'mzone', 'sequence': 2, 'zone': 2},
+                                                {'controller': 0, 'location': 'szone', 'sequence': 5, 'zone': 12}])
+            self.assertEqual(M.interpret(prompt, [0, 8, 5])['places'], prompt['places'][1:])
+            with self.assertRaisesRegex(M.RouteError, '選べない'):
+                M.interpret(prompt, [0, 4, 2])
+        with self.assertRaises(M.RouteError):
+            M.parse_prompt(b'\x12\0\x01')
+
+    def test_unsupported_columns(self):
+        for location, sequence in ((8, 6), (8, 7), (4, 7)):
+            with self.assertRaisesRegex(M.RouteError, '未対応の列'):
+                M.parse_prompt(b'\x0c\0' + card(9, location, sequence, b'\0') + u32(221))
 
     def test_small_prompts(self):
         for raw, response, want in (
@@ -290,17 +339,17 @@ class PromptTest(unittest.TestCase):
                 (b'\x8f\0\x02' + u32(3, 4), 0, {'type': 'announce_number', 'index': 0, 'value': 3}),
                 (b'\x8e\0', 89631139, {'type': 'announce_card', 'value': 89631139}),
                 (b'\x8c\0\x01' + u32(255), 2, {'type': 'announce_race', 'value': 2}),
-                (b'\x19\0\0', -1, {'type': 'sort_default'}), (b'\x0a\0', 3, {'type': 'end_turn'})):
+                (b'\x19\0\0', -1, {'type': 'sort_default'}), (b'\x0a\0\0\0\0\x01', 3, {'type': 'end_turn'})):
             self.assertEqual(self.ask(raw, response), want)
         self.assertEqual(self.ask(b'\x0c\0' + card(9, 4, 0, b'\0') + u32(221), 1)['card']['code'], 9)
         self.assertEqual(self.ask(b'\x19\0\x02' + card(1, 1, 0) + card(2, 1, 1), [1, 0])['order'], [1, 0])
         self.assertEqual(self.ask(b'\x16\0' + struct.pack('<HH', 1, 2) + b'\x01' + card(1, 4, 0, b'\x03\0'), [2, 0])['counts'], [2])
-        for raw, response in ((b'\x13\0' + u32(9) + b'\x05', 3), (b'\x0d\0' + u32(30), 2), (b'\x0e\0\x01' + u32(1), 1), (b'\x0a\0', 0)):
+        for raw, response in ((b'\x13\0' + u32(9) + b'\x05', 3), (b'\x0d\0' + u32(30), 2), (b'\x0e\0\x01' + u32(1), 1), (b'\x0a\0\0\0\x01\x01', 0)):
             with self.assertRaises(M.RouteError):
                 self.ask(raw, response)
 
     def test_unknown(self):
-        for raw in (b'\x63\0', b'\x0c\0\x01', b'\x0b\0\x01' + card(1, 3, 0) + b'\0' * 5):
+        for raw in (b'\x63\0', b'\x0d\x02' + u32(30), b'\x0c\0\x01', b'\x0b\0\x01' + card(1, 3, 0) + b'\0' * 5):
             with self.assertRaises(M.RouteError):
                 M.parse_prompt(raw)
 
@@ -351,10 +400,15 @@ class TraceTest(unittest.TestCase):
             steps[i] = {**steps[i], **change}
             return {**TRACE, 'steps': steps}
 
+        def column(sequence):
+            raw = u32(16, 3, LEMNIS, 8 << 8 | sequence << 16 | 1 << 24).hex()
+            return broken(4, board=[{**side, 'szone': raw} for side in TRACE['steps'][4]['board']])
+
         route = self.share['route']
         for responses, trace, at, message in (
                 (route, broken(4, accepted=False), 4, '受け付け'), (route, broken(4, prompt=None), 4, '求めていない'),
-                (route, broken(4, prompt='6300'), 4, '未知の問い合わせ'), (route, {**TRACE, 'steps': TRACE['steps'][:3]}, 3, '届いて'),
+                (route, broken(4, prompt='6300'), 4, '未知の問い合わせ'),
+                (route, column(6), 4, '未対応の列'), (route, column(7), 4, '未対応の列'), (route, {**TRACE, 'steps': TRACE['steps'][:3]}, 3, '届いて'),
                 ([*route[:2], 99, *route[3:]], TRACE, 2, '未知の応答')):
             got = M.describe_trace(responses, trace, self.cards)
             self.assertEqual((got['status'], len(got['responses'])), ('failed', at))
@@ -369,37 +423,256 @@ class TraceTest(unittest.TestCase):
             M.engine_input({**self.share, 'hand': [123]}, self.cards)
 
 
+VERSION = '20261229-e1b38a13'
+CONTENT = {name: name.encode() for name in M.ENGINE_FILES}
+DIGESTS = {VERSION: {name: hashlib.sha256(data).hexdigest() for name, data in CONTENT.items()}}
+
+
+def fetch(url):
+    return CONTENT[url.rsplit('/', 1)[1]]
+
+
 class EngineTest(unittest.TestCase):
+    def setUp(self):
+        for context in (tempfile.TemporaryDirectory(), contextlib.redirect_stderr(io.StringIO()), mock.patch.dict(M.ENGINE_SHA256, DIGESTS)):
+            value = context.__enter__()
+            self.addCleanup(context.__exit__, None, None, None)
+            if isinstance(value, str):
+                self.root = Path(value) / 'cache'
+
     def test_fetch_and_cache(self):
-        version = '20261229-e1b38a13'
-        with tempfile.TemporaryDirectory() as d, contextlib.redirect_stderr(io.StringIO()):
-            root = Path(d) / 'cache'
+        with self.assertRaises(M.RouteError):
+            M.ensure_engine(VERSION, self.root, offline=True)
+        for broken in ([b'search_engine.mjs', OSError('切断')], [b'search_engine.mjs', ValueError('不正な値')]):
             with self.assertRaises(M.RouteError):
-                M.ensure_engine(version, root, offline=True)
-            with self.assertRaises(M.RouteError):
-                M.ensure_engine(version, root, get=mock.Mock(side_effect=[b'x', OSError('切断')]))
-            self.assertEqual(list(root.iterdir()), [])
-            get = mock.Mock(side_effect=lambda url: url.encode())
-            folder = M.ensure_engine(version, root, get=get)
-            self.assertEqual((folder / 'defs.bin').read_bytes(), f'{M.ENGINE_URL}/{version}/defs.bin'.encode())
-            M.ensure_engine(version, root, offline=True, get=get)
-            self.assertEqual(get.call_count, len(M.ENGINE_FILES))
+                M.ensure_engine(VERSION, self.root, get=mock.Mock(side_effect=broken))
+            self.assertEqual(list(self.root.iterdir()), [])
+        get = mock.Mock(side_effect=fetch)
+        folder = M.ensure_engine(VERSION, self.root, get=get)
+        self.assertEqual({p.name: p.read_bytes() for p in folder.iterdir()}, CONTENT)
+        self.assertEqual([p.name for p in self.root.iterdir()], [VERSION])
+        M.ensure_engine(VERSION, self.root, offline=True, get=get)
+        self.assertEqual([c.args[0] for c in get.call_args_list], [f'https://yazirusis.com/sim/{VERSION}/{f}' for f in M.ENGINE_FILES])
+
+    def test_digest_checked_on_fetch(self):
+        for bad in M.ENGINE_FILES:
+            with self.assertRaisesRegex(M.RouteError, f'{re.escape(bad)} の SHA-256'):
+                M.ensure_engine(VERSION, self.root, get=lambda url: b'evil' if url.endswith(bad) else fetch(url), allow_unverified=True)
+            self.assertEqual(list(self.root.iterdir()), [])
+
+    def test_digest_checked_on_cache(self):
+        folder = M.ensure_engine(VERSION, self.root, get=fetch)
+        get = mock.Mock()
+        for name in M.ENGINE_FILES:
+            for change, message in ((lambda p: p.write_bytes(b'evil'), 'SHA-256'), (lambda p: p.unlink(), 'ありません')):
+                change(folder / name)
+                with self.assertRaisesRegex(M.RouteError, message):
+                    M.ensure_engine(VERSION, self.root, get=get, allow_unverified=True)
+                (folder / name).write_bytes(CONTENT[name])
+        get.assert_not_called()
+
+    def test_lost_race_uses_verified_winner(self):
+        for winner, error in ((CONTENT, None), ({**CONTENT, 'defs.bin': b'evil'}, 'SHA-256')):
+            root = self.root / str(error)
+
+            def get(url):
+                (root / VERSION).mkdir(exist_ok=True)
+                for name, data in winner.items():
+                    (root / VERSION / name).write_bytes(data)
+                return fetch(url)
+
+            with self.assertRaisesRegex(M.RouteError, error) if error else contextlib.nullcontext():
+                self.assertEqual(M.ensure_engine(VERSION, root, get=get), root / VERSION)
+
+    def test_unregistered_version(self):
+        get, other = mock.Mock(side_effect=fetch), '20990101-00000000'
+        with self.assertRaisesRegex(M.RouteError, '--allow-unverified-engine'):
+            M.ensure_engine(other, self.root, get=get)
+        get.assert_not_called()
+        M.ensure_engine(other, self.root, get=get, allow_unverified=True)
+        with self.assertRaisesRegex(M.RouteError, '--allow-unverified-engine'):  # 前に許可した版でも、毎回許可が要る
+            M.ensure_engine(other, self.root, get=get)
 
     def test_version_cannot_escape(self):
         get = mock.Mock()
-        for version in ('../../etc', '20261229-e1b38a13/..', '20261229-e1b38a13\n', '', '20261229'):
-            with self.assertRaises(M.RouteError):
-                M.ensure_engine(version, Path('/nonexistent'), get=get)
+        for version in ('../../etc', '20261229-e1b38a13/..', '20261229-e1b38a13\n', '', '20261229', '２０２６１２２９-e1b38a13',
+                        '20261229-e1b38a1３', '20261229-E1B38A13'):
+            with self.assertRaisesRegex(M.RouteError, '書き方'):
+                M.ensure_engine(version, Path('/nonexistent'), get=get, allow_unverified=True)
         get.assert_not_called()
 
+    def test_ledger(self):
+        self.root.mkdir()
+        good = [1, 0, 33, '名前', 1]
+        path = self.root / 'cards.json'
+        path.write_text(json.dumps([good]))
+        self.assertEqual(M.load_ledger(self.root), [good])
+        for bad in ({}, [], 5, None, [5], [good[:4]], [[*good, 1]], [good, ['1', *good[1:]]], [[-1, *good[1:]]], [[True, *good[1:]]],
+                    [[1, 1 << 32, 33, 'x', 1]], [[1, 0, 1.5, 'x', 1]], [[1, 0, 33, None, 1]], [[1, 0, 33, '\ud800', 1]], [[1, 0, 33, 'x', 2]],
+                    [[1, 0, 33, 'x', True]]):
+            path.write_text(json.dumps(bad))
+            with self.assertRaisesRegex(M.RouteError, '台帳', msg=bad):
+                M.load_ledger(self.root)
+        for raw in (b'', b'[', b'\xff', b'[' * 200000):
+            path.write_bytes(raw)
+            with self.assertRaisesRegex(M.RouteError, '台帳', msg=raw[:5]):
+                M.load_ledger(self.root)
+
+
+class DownloadTest(unittest.TestCase):
+    URL = f'{M.ENGINE_URL}/{VERSION}/defs.bin'
+
+    def get(self, body, length):
+        response = mock.MagicMock(headers={} if length is None else {'Content-Length': length})
+        response.read.side_effect = lambda n: body[:n]
+        response.__enter__.return_value = response
+        with mock.patch.object(M.urllib.request, 'build_opener') as opener:
+            opener.return_value.open.return_value = response
+            data = M.download(self.URL)
+        opener.assert_called_once_with(M.SameOriginRedirect)
+        return data
+
+    def test_content_length(self):
+        self.assertEqual([self.get(b'abc', n) for n in ('3', None)], [b'abc', b'abc'])
+        for length in ('x', '', '-3', '+3', '3.0', '３', '3, 3', '9' * 5000):
+            with self.assertRaisesRegex(M.RouteError, 'Content-Length', msg=length[:9]):
+                self.get(b'abc', length)
+        for length in ('4', '2', '0'):
+            with self.assertRaisesRegex(M.RouteError, '途中で切れ'):
+                self.get(b'abc', length)
+        with mock.patch.object(M, 'MAX_ENGINE_FILE', 2):
+            for length in ('3', None):
+                with self.assertRaisesRegex(M.RouteError, '大きすぎ'):
+                    self.get(b'abc', length)
+
+    def test_origin(self):
+        redirect = M.SameOriginRedirect()
+        request = urllib.request.Request(self.URL)
+
+        def follow(url):
+            return redirect.redirect_request(request, None, 302, 'Found', email.message.Message(), url)
+
+        for url in ('https://yazirusis.com/other', 'https://yazirusis.com:443/other'):
+            self.assertEqual(follow(url).full_url, url)
+        with mock.patch.object(M.urllib.request, 'build_opener') as opener:
+            for url in ('http://yazirusis.com/x', 'https://example.test/x', 'https://yazirusis.com.example.test/x', 'https://yazirusis.com@example.test/x',
+                        'https://user@yazirusis.com/x', 'https://yazirusis.com:8443/x', 'https://www.yazirusis.com/x', 'file:///etc/passwd',
+                        'ftp://yazirusis.com/x', 'https://[broken/x', ''):
+                for call in (follow, M.download):
+                    with self.assertRaisesRegex(M.RouteError, '取得先', msg=url):
+                        call(url)
+        opener.assert_not_called()
+
+
+class ReplayTest(unittest.TestCase):
+    def call(self, *, sandbox=('box', '--'), result=None, route=(), allow=False, node='/bin/node'):
+        result = result or (0, json.dumps({**TRACE, 'steps': []}).encode(), b'')
+        with mock.patch.object(M.shutil, 'which', return_value=node), mock.patch.object(M, 'find_sandbox', return_value=sandbox), \
+                mock.patch.object(M, 'run_limited', return_value=result) as limited, contextlib.redirect_stderr(io.StringIO()) as err:
+            try:
+                M.run_engine(Path('/tmp'), {'route': list(route)}, allow)
+            finally:
+                self.limited, self.err = limited, err.getvalue()
+        return limited.call_args.args[0]
+
     def test_node_is_restricted(self):
-        done = mock.Mock(returncode=0, stdout='{}')
-        with mock.patch.object(M.shutil, 'which', return_value='/bin/node'), mock.patch.object(M.subprocess, 'run', return_value=done) as call:
-            M.run_engine(Path('/tmp'), {})
-        self.assertIn('--permission', call.call_args.args[0])
-        self.assertFalse([a for a in call.call_args.args[0] if 'write' in a or 'child' in a])
-        with mock.patch.object(M.shutil, 'which', return_value=None), self.assertRaisesRegex(M.RouteError, 'Node'):
-            M.run_engine(Path('/tmp'), {})
+        command = self.call()
+        self.assertEqual(command[:2], ['box', '--'])
+        self.assertIn('--permission', command)
+        self.assertFalse([a for a in command if 'write' in a or 'child' in a])
+        with self.assertRaisesRegex(M.RouteError, 'Node'):
+            self.call(node=None)
+
+    def test_fails_closed_without_isolation(self):
+        with self.assertRaisesRegex(M.RouteError, '--allow-unisolated-replay'):
+            self.call(sandbox=None)
+        self.limited.assert_not_called()
+        self.assertIn('--permission', self.call(sandbox=None, allow=True))
+        self.assertIn('隔離せずに', self.err)
+        self.assertEqual(self.call(allow=True)[0], 'box')  # 隔離できるなら、許可があっても隔離する
+
+    def test_sandbox_must_really_isolate(self):
+        def find(*outputs, tools=('bwrap', 'unshare')):
+            results = [o if isinstance(o, Exception) else mock.Mock(returncode=o[0], stdout=o[1]) for o in outputs]
+            with mock.patch.object(M.shutil, 'which', side_effect=lambda t: f'/bin/{t}' if t in tools else None), \
+                    mock.patch.object(M.os, 'readlink', return_value='net:[1]'), mock.patch.object(M.subprocess, 'run', side_effect=results):
+                got = M.find_sandbox('/bin/node', Path('/x'))
+            return got and got[0]
+
+        self.assertEqual(find((0, 'net:[2]')), '/bin/bwrap')
+        for failed in ((0, 'net:[1]'), (1, 'net:[2]'), (0, ''), (0, 'x'), OSError('x'), subprocess.TimeoutExpired('x', 1)):
+            self.assertEqual(find(failed, (0, 'net:[2]')), '/bin/unshare', failed)
+            self.assertIsNone(find(failed, failed), failed)
+        self.assertIsNone(find(tools=()))
+        with mock.patch.object(M.os, 'readlink', side_effect=OSError):
+            self.assertIsNone(M.find_sandbox('/bin/node', Path('/x')))
+        bwrap, unshare = M.sandbox_commands('/bin/node', Path('/x'))
+        self.assertIn('--unshare-all', bwrap)
+        self.assertTrue({'--net', '--map-root-user'} <= set(unshare))
+
+    def test_response_limit(self):
+        self.call(route=[0] * M.MAX_RESPONSES)
+        with self.assertRaisesRegex(M.RouteError, '多すぎ'):
+            self.call(route=[0] * (M.MAX_RESPONSES + 1))
+        self.limited.assert_not_called()
+        script = M.REPLAY.read_text(encoding='utf-8')
+        self.assertIn(f'MAX_RESPONSES = {M.MAX_RESPONSES};', script)
+        self.assertIn(f'DUMMY_DECK = {M.DUMMY_DECK};', script)
+
+    def test_bad_output(self):
+        good = TRACE['steps'][0]
+        board = good['board']
+        self.assertEqual(M.parse_trace(json.dumps(TRACE).encode(), 21), TRACE)
+        bad = [b'', b'{', b'\xff', b'[' * 200000, b'null', b'[]', b'{}', b'9' * 5000]
+        bad += [json.dumps({**TRACE, **change}).encode() for change in (
+            {'initial': None}, {'initial': board[:1]}, {'initial': [{}, {}]}, {'initial': [{**board[0], 'hand': 'xy'}, board[1]]},
+            {'initial': [{**board[0], 'hand': 'abc'}, board[1]]}, {'initial': [{**board[0], 'hand': 5}, board[1]]},
+            {'steps': None}, {'steps': [5]}, {'steps': [{}]}, {'steps': [good] * 22},
+            *({'steps': [{**good, **step}]} for step in (
+                {'prompt': 5}, {'prompt': 'zz'}, {'prompt': None}, {'accepted': 1}, {'board': None}, {'accepted': False},
+                {'effects': None}, {'effects': [5]}, {'effects': [[1, 2]]}, {'effects': [[1, 2, '3']]}, {'effects': [[1, 2, -1]]})))]
+        for data in bad:
+            with self.assertRaises(M.RouteError, msg=data[:80]):
+                M.parse_trace(data, 21)
+        for data in (b'00', b'ff00000000', b'1000000001000000'):  # 長さの食い違う盤面データ
+            with self.assertRaises(M.RouteError):
+                M.parse_query(bytes.fromhex(data.decode()))
+        with self.assertRaisesRegex(M.RouteError, '終了コード 9.*だめ'):
+            self.call(result=(9, b'', 'だめ'.encode() + b'\xff'))
+
+    def test_output_is_limited(self):
+        def python(code, data=b'', **kw):
+            return M.run_limited([sys.executable, '-c', code], data, **{'timeout': 30, 'limits': (1000, 100), **kw})
+
+        echo = 'import sys; sys.stdout.write(sys.stdin.read()); sys.stderr.write("e" * 100); sys.exit(4)'
+        self.assertEqual(python(echo, b'x' * 1000), (4, b'x' * 1000, b'e' * 100))
+        forever = 'import sys\nwhile True: sys.{}.write("x" * 4096)'
+        for stream in ('stdout', 'stderr'):
+            with self.assertRaisesRegex(M.RouteError, f'{stream}.*上限'):
+                python(forever.format(stream))
+        for code in ('import time; time.sleep(60)', 'import os, time; os.close(1); os.close(2); time.sleep(60)'):
+            start = time.monotonic()
+            with self.assertRaises(subprocess.TimeoutExpired):
+                python(code, timeout=0.5)
+            self.assertLess(time.monotonic() - start, 20)
+        with tempfile.TemporaryDirectory() as d:  # 孫プロセスも残さない
+            path = Path(d) / 'pid'
+            with self.assertRaises(subprocess.TimeoutExpired):
+                python(f'import subprocess, sys, time\np = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])\n'
+                       f'open({str(path)!r}, "w").write(str(p.pid)); time.sleep(60)', timeout=2)
+            self.assertTrue(self.gone(int(path.read_text())))
+
+    @staticmethod
+    def gone(pid):
+        for _ in range(100):
+            try:
+                if Path(f'/proc/{pid}/stat').read_text().rsplit(')', 1)[1].split()[0] == 'Z':
+                    return True
+                os.kill(pid, 0)
+            except (ProcessLookupError, FileNotFoundError):
+                return True
+            time.sleep(0.05)
+        return False
 
 
 class CliTest(unittest.TestCase):
@@ -442,9 +715,56 @@ class CliTest(unittest.TestCase):
         code, out, err = run('--json', encode(share(engine='v2', route=[0])))
         self.assertEqual((code, json.loads(out)['route']['status']), (3, 'unresolved'))
         self.assertIn('エンジンの版', err)
+        code, out, err = run('--json', encode(share(engine='20990101-00000000', route=[0])))
+        self.assertEqual((code, json.loads(out)['route']['raw']), (3, [0]))
+        self.assertIn('--allow-unverified-engine', err)
         code, out, _ = run('--no-replay', SAMPLE)
         self.assertEqual(code, 0)
         self.assertIn('意味は復元していません', out)
+
+    def test_broken_boundaries_keep_partial_result(self):
+        """台帳・再生出力・取得のどこが壊れていても、デッキと生の応答列を出して終了コード 3。"""
+        def check(argv, message):
+            for form in ([], ['--json']):
+                code, out, err = run(*form, *argv, SAMPLE)
+                self.assertEqual(code, 3, message)
+                self.assertRegex(err, message)
+                if form:
+                    got = json.loads(out)
+                    self.assertEqual((len(got['deck']['main']), got['route']['raw'], got['route']['status']),
+                                     (40, M.decode_share(SAMPLE)['route'], 'unresolved'))
+                else:
+                    self.assertTrue('メインデッキ 40枚' in out and '生の応答列' in out)
+
+        ledger = json.dumps(LEDGER).encode()
+        with tempfile.TemporaryDirectory() as d:
+            folder = Path(d) / VERSION
+            folder.mkdir()
+            for name, data in {**CONTENT, 'cards.json': ledger}.items():
+                (folder / name).write_bytes(data)
+            argv = ['--engine-dir', d, '--offline']
+            check(argv, 'SHA-256')
+            with mock.patch.object(M, 'verify_engine'), mock.patch.object(M.shutil, 'which', return_value='/bin/node'), \
+                    mock.patch.object(M, 'find_sandbox', return_value=['box']):
+                for output in (b'{}', b'null', b'[', b'{"initial": 1}'):
+                    with mock.patch.object(M, 'run_limited', return_value=(0, output, b'')):
+                        check(argv, '再生の出力')
+                with mock.patch.object(M, 'run_limited', side_effect=M.RouteError('上限を超えました')):
+                    check(argv, '上限')
+                (folder / 'cards.json').write_text('[[1]]')
+                check(argv, '台帳')
+        response = mock.MagicMock(headers={'Content-Length': 'abc'})
+        response.__enter__.return_value = response
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(M.urllib.request, 'build_opener') as opener:
+            opener.return_value.open.return_value = response
+            check(['--engine-dir', d], 'Content-Length')
+
+    def test_flags_reach_the_checks(self):
+        for argv, want in (([], False), (['--allow-unverified-engine', '--allow-unisolated-replay'], True)):
+            with mock.patch.object(M, 'ensure_engine', return_value=Path('/x')) as engine, \
+                    mock.patch.object(M, 'load_ledger', return_value=LEDGER), mock.patch.object(M, 'run_engine', return_value=TRACE) as replay:
+                self.assertEqual(run(*argv, SAMPLE)[0], 0)
+            self.assertEqual((engine.call_args.kwargs['allow_unverified'], replay.call_args.args[2]), (want, want))
 
 
 if __name__ == '__main__':

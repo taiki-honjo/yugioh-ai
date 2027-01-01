@@ -17,17 +17,21 @@ import argparse
 import base64
 import binascii
 from collections import Counter
+import hashlib
 import http.client
 import json
 import os
 from pathlib import Path
 import re
+import selectors
 import shutil
+import signal
 import sqlite3
 import struct
 import subprocess
 import sys
 import tempfile
+import time
 from typing import Any, Callable, Optional
 import urllib.parse
 import urllib.request
@@ -36,14 +40,28 @@ import zlib
 REPO = Path(__file__).resolve().parents[1]
 ASSETS = Path(os.environ.get('YGO_ASSET_ROOT') or '/home/ubuntu/Documents/Codex/2026-11-12/https-github-com-taiki-honjo-yugioh/.yugioh-ai')
 CDB = 'duel_arena/card_data/ja-latest-cards.cdb'
-ENGINE_URL = 'https://yazirusis.com/sim'
+ENGINE_HOST = 'yazirusis.com'
+ENGINE_URL = f'https://{ENGINE_HOST}/sim'
 ENGINE_FILES = ('search_engine.mjs', 'search_engine.wasm', 'defs.bin', 'cards.json')
+# 公開サンプルの再生で確かめた版の SHA-256。ここに無い版のコードは、明示的に許可されない限り取得も実行もしない
+ENGINE_SHA256 = {
+    '20261229-e1b38a13': {
+        'search_engine.mjs': '6260ed17f48d3f4d0532a58646388d2cc1c44b653239ac91e238041cc43510c6',
+        'search_engine.wasm': 'cc492db2e5dc0cc498753df053e479ba7c369d09b17d13152fb111fc9bdfb555',
+        'defs.bin': '3fa9397016befd77765601f360d4d750db5acb80e408f8e9aa4a45cc2dbe4dcf',
+        'cards.json': '87f995c1908c60523703592e3ad6399b6d689905002bc6e30e17bc3a7d373e1a',
+    },
+}
 REPLAY = Path(__file__).with_name('board_sim_replay.mjs')
 
 FORMAT_VERSION = 1
 SCHEMA = 'board-sim-decode/1'
 MAX_RAW = 1 << 20  # 展開後の上限（実物は 1 KB 以下）
 MAX_ENGINE_FILE = 64 << 20
+MAX_RESPONSES = 1000  # 公開サンプルの最大は 124（board_sim_replay.mjs と同じ）
+MAX_STDOUT = 16 << 20
+MAX_STDERR = 1 << 20
+REPLAY_TIMEOUT = 120
 DUMMY_DECK = 20  # サイトがデッキの後ろへ足す「不明なカード」の枚数（board_sim_replay.mjs と同じ）
 GROUPS = ('field', 'hand', 'grave', 'removed')
 GROUP_NAMES = {'field': 'フィールド', 'hand': '手札', 'grave': '墓地', 'removed': '除外'}
@@ -56,7 +74,8 @@ LOCATION_NAMES = {'deck': 'デッキ', 'hand': '手札', 'mzone': 'モンスタ�
                   'removed': '除外', 'extra': 'EXデッキ', 'overlay': 'X素材'}
 POSITIONS = {1: '表側攻撃表示', 2: '裏側攻撃表示', 4: '表側守備表示', 8: '裏側守備表示'}
 COMMANDS = ('summon', 'special_summon', 'change_position', 'set_monster', 'set_spell_trap', 'activate')
-COMMAND_TITLES = {'summon': '{}を召喚', 'special_summon': '{}を特殊召喚', 'change_position': '{}の表示形式を変更',
+BATTLE_COMMANDS = ('activate', 'attack')
+COMMAND_TITLES = {'attack': '{}で攻撃', 'summon': '{}を召喚', 'special_summon': '{}を特殊召喚', 'change_position': '{}の表示形式を変更',
                   'set_monster': '{}をセット', 'set_spell_trap': '{}をセット'}
 TYPE_MONSTER, TYPE_SPELL, TYPE_TRAP, TYPE_PENDULUM = 1, 2, 4, 0x1000000
 DESC_PENDULUM_SCALE = 1160  # 「Pゾーンに置く」を表すシステム文字列
@@ -150,11 +169,10 @@ def unpack_msgpack(data: bytes) -> Any:
 def extract_data(source: str) -> str:
     """URL 全体、「d=...」、中身だけ、のどれからでも d の値を取り出す。"""
     text = source.strip().split('#', 1)[0]
-    if '?' in text:
-        text = text.split('?', 1)[1]
-    elif '://' in text:
-        raise ShareError('URL に d= がありません')
-    if '=' in text.rstrip('='):
+    is_url = '?' in text or '://' in text
+    if is_url:
+        text = text.partition('?')[2]
+    if is_url or '=' in text.rstrip('='):
         values = urllib.parse.parse_qs(text, keep_blank_values=True).get('d', [])
         if len(values) != 1:
             raise ShareError('URL に d= がありません' if not values else 'URL に d= が複数あります')
@@ -294,18 +312,22 @@ class Reader:
         return int.from_bytes(self.data[self.pos - size:self.pos], 'little')
 
     def card(self, extra: Optional[str] = None) -> dict:
-        """extra: description(u32) / sum(u32) / counter(u16) / sub(u8: 表示形式・X素材の番号・リリース数)"""
+        """extra: description(u32) / sum(u32) / counter(u16) / direct_attack(u8) / sub(u8: 表示形式・X素材の番号・リリース数)"""
         code, controller, location, sequence = self.uint(4), self.uint(1), self.uint(1), self.uint(1)
         place = LOCATIONS.get(location & ~OVERLAY)
         if place is None:
             raise RouteError(f'未知の場所コードです: {location}')
+        if place in ('mzone', 'szone'):
+            zone_index(place, sequence)
         card = {'code': code, 'controller': controller, 'location': place, 'sequence': sequence}
         if location & OVERLAY:
             card['overlay'] = True
         if extra:
-            value = self.uint({'description': 4, 'sum': 4, 'counter': 2, 'sub': 1}[extra])
-            if extra == 'description':
-                card['description'] = value
+            value = self.uint({'description': 4, 'sum': 4, 'counter': 2, 'direct_attack': 1, 'sub': 1}[extra])
+            if extra in ('description', 'sum', 'counter'):
+                card[extra] = value
+            elif extra == 'direct_attack':
+                card[extra] = bool(value)
             elif extra == 'sub' and location & OVERLAY:
                 card['overlay_sequence'] = value
         return card
@@ -319,18 +341,32 @@ PROMPTS = {10: 'battle', 11: 'idle', 12: 'effect_yes_no', 13: 'yes_no', 14: 'opt
            26: 'select_unselect', 140: 'announce_race', 141: 'announce_attribute', 142: 'announce_card', 143: 'announce_number'}
 
 
+def open_places(mask: int, player: int) -> list[dict]:
+    """場所を選ぶ問い合わせの、選べるゾーン。マスクは立っているビットが選べない側で、下位 16 ビットが問い合わせを受けた本人、
+    上位が相手。それぞれ 0〜6 がモンスター、8〜13 が魔法罠（13 はフィールド）。14・15（旧ルールのＰゾーン）は扱わない。"""
+    return [{'controller': controller, 'location': location, 'sequence': sequence, 'zone': zone_index(location, sequence)}
+            for controller in (player, 1 - player) for location, count, shift in (('mzone', 7, 0), ('szone', 6, 8))
+            for sequence in range(count) if not mask >> (sequence + shift + (0 if controller == player else 16)) & 1]
+
+
 def parse_prompt(data: bytes) -> dict:
     r = Reader(data)
     message = r.uint(1)
     kind = PROMPTS.get(message)
     if kind is None:
         raise RouteError(f'未知の問い合わせです: MSG {message}')
-    if kind == 'select_sum':
-        r.uint(1)
+    mode = r.uint(1) if kind == 'select_sum' else None
     p: dict[str, Any] = {'kind': kind, 'message': message, 'player': r.uint(1)}
-    if kind == 'idle':
+    if p['player'] > 1:
+        raise RouteError(f'問い合わせ {kind} のプレイヤーが不正です: {p["player"]}')
+    if kind == 'battle':
+        p['actions'] = [{'command': name, 'card': card, 'response': i << 16 | n} for n, name in enumerate(BATTLE_COMMANDS)
+                        for i, card in enumerate(r.cards('description' if name == 'activate' else 'direct_attack'))]
+        p['can_main_phase_2'], p['can_end_turn'] = bool(r.uint(1)), bool(r.uint(1))
+    elif kind == 'idle':
         p['actions'] = [{'command': name, 'card': card, 'response': i << 16 | n} for n, name in enumerate(COMMANDS)
                         for i, card in enumerate(r.cards('description' if name == 'activate' else None))]
+        p['can_battle_phase'], p['can_end_turn'], p['can_shuffle_hand'] = bool(r.uint(1)), bool(r.uint(1)), bool(r.uint(1))
     elif kind == 'chain':
         count = r.uint(1)
         r.uint(9)
@@ -347,11 +383,13 @@ def parse_prompt(data: bytes) -> dict:
         p['finishable'], p['cancelable'], p['min'], p['max'] = bool(r.uint(1)), bool(r.uint(1)), r.uint(1), r.uint(1)
         p['cards'], p['selected'] = r.cards('sub'), r.cards('sub')
     elif kind == 'select_sum':
+        p['mode'] = mode
         p['sum'], p['min'], p['max'] = r.uint(4), r.uint(1), r.uint(1)
         p['mandatory'] = r.cards('sum')
         p['cards'] = r.cards('sum')
     elif kind in ('place', 'disable_field'):
-        p['count'] = r.uint(1)
+        p['count'], p['unavailable_mask'] = r.uint(1), r.uint(4)
+        p['places'] = open_places(p['unavailable_mask'], p['player'])
     elif kind == 'position':
         p['code'], p['choices'] = r.uint(4), r.uint(1)
     elif kind == 'effect_yes_no':
@@ -388,11 +426,17 @@ def parse_query(data: bytes) -> list[dict]:
         where = values.get(0x2, 0)
         out.append({'code': values.get(0x1, 0), 'sequence': where >> 16 & 255, 'position': where >> 24 & 127,
                     'materials': [body.uint(4) for _ in range(body.uint(4))] if flags & 0x10000 else []})
+    if pos != len(data):
+        raise RouteError('エンジンの盤面データの後ろに余分なデータがあります')
     return out
 
 
 def zone_index(location: str, sequence: int) -> int:
-    """目標盤面のゾーン指定と同じ 0〜12 の番号（モンスター 0〜6、魔法罠 7〜11、フィールド 12）。"""
+    """目標盤面のゾーン指定と同じ 0〜12 の番号（モンスター 0〜6、魔法罠 7〜11、フィールド 12）。
+
+    魔法罠の列 6・7 は旧ルールのＰゾーンで、このサイトの形式には対応する番号が無い。"""
+    if sequence > (6 if location == 'mzone' else 5):
+        raise RouteError(f'未対応の列です: {LOCATION_NAMES[location]}の {sequence}')
     return sequence if location == 'mzone' else 12 if sequence == 5 else 7 + sequence
 
 
@@ -422,17 +466,14 @@ def interpret(prompt: dict, response: Any) -> dict:
     """問い合わせと応答の組を、対象のカードまで決まった操作にする。解釈できなければ RouteError。"""
     kind = prompt['kind']
     number = response if is_int(response) else None
-    if kind == 'idle' and number is not None:
+    if kind in ('idle', 'battle') and number is not None:
         for action in prompt['actions']:
             if action['response'] == number:
                 return {'type': action['command'], 'card': action['card']}
-        special = {6: 'to_battle_phase', 7: 'end_turn', 8: 'shuffle_hand'}.get(number)
-        if special:
-            return {'type': special}
-    elif kind == 'battle' and number is not None:
-        special = {2: 'to_main_phase_2', 3: 'end_turn'}.get(number)
-        if special:
-            return {'type': special}
+        special = {'idle': {6: ('to_battle_phase', 'can_battle_phase'), 7: ('end_turn', 'can_end_turn'), 8: ('shuffle_hand', 'can_shuffle_hand')},
+                   'battle': {2: ('to_main_phase_2', 'can_main_phase_2'), 3: ('end_turn', 'can_end_turn')}}[kind].get(number)
+        if special and prompt[special[1]]:
+            return {'type': special[0]}
     elif kind == 'chain' and number is not None:
         return {'type': 'pass'} if number == -1 else {'type': 'activate', 'card': pick(prompt['cards'], number, 'チェーン')}
     elif kind in ('select_card', 'select_tribute', 'select_unselect', 'select_sum'):
@@ -457,10 +498,12 @@ def interpret(prompt: dict, response: Any) -> dict:
             places = []
             for controller, location, sequence in zip(*[iter(response)] * 3):
                 name = LOCATIONS.get(location)
-                if controller > 1 or name not in ('mzone', 'szone') or sequence > (6 if name == 'mzone' else 7):
+                if controller > 1 or name not in ('mzone', 'szone'):
                     raise RouteError(f'未知のゾーンです: {[controller, location, sequence]}')
-                places.append({'controller': controller, 'location': name, 'sequence': sequence,
-                               'zone': zone_index(name, sequence)})
+                place = {'controller': controller, 'location': name, 'sequence': sequence, 'zone': zone_index(name, sequence)}
+                if place not in prompt['places']:
+                    raise RouteError(f'選べないゾーンです: {[controller, location, sequence]}')
+                places.append(place)
             return {'type': 'select_place', 'places': places}
     elif kind == 'position' and number in POSITIONS:
         return {'type': 'select_position', 'code': prompt['code'], 'position': number}
@@ -493,7 +536,7 @@ def card_place(card: dict) -> str:
     owner = '相手の' if card['controller'] else ''
     if card.get('overlay'):
         return f'{owner}X素材'
-    if card['location'] in ('mzone', 'szone') and card['sequence'] <= 6:
+    if card['location'] in ('mzone', 'szone'):
         return owner + ZONES[zone_index(card['location'], card['sequence'])]
     return owner + LOCATION_NAMES[card['location']]
 
@@ -504,7 +547,7 @@ def head_title(action: dict, prompt: dict, before: dict, cards: Cards) -> Option
     fixed = {'end_turn': 'ターンを終了', 'to_battle_phase': 'バトルフェイズへ', 'to_main_phase_2': 'メインフェイズ2へ'}.get(kind)
     if fixed:
         return fixed
-    if kind not in COMMANDS:
+    if kind != 'activate' and kind not in COMMAND_TITLES:
         return None
     card = action['card']
     name = cards.name(card['code'])
@@ -585,6 +628,7 @@ def describe_trace(route: list, trace: dict, cards: Cards) -> dict:
             action = interpret(prompt, response)
             if not raw['accepted']:
                 raise RouteError('エンジンがこの応答を受け付けませんでした')
+            after = parse_board(raw['board'])
         except RouteError as e:
             out.update(status='failed', error=f'応答 {i}（{response!r}）: {e}')
             break
@@ -611,7 +655,7 @@ def describe_trace(route: list, trace: dict, cards: Cards) -> dict:
                                      else f'{name}（{cards.name(code)}の{label}）の効果を発動')
             if not any((e['code'], e['number']) == (code, number) for e in step['effects']):
                 step['effects'].append(effect)
-        board = parse_board(raw['board'])
+        board = after
         step['board'] = out['final_board'] = board
         candidates = {k: v for k, v in prompt.items() if k not in ('kind', 'message')}
         out['responses'].append({'index': i, 'step': step['index'], 'response': response, 'prompt': prompt['kind'],
@@ -639,24 +683,77 @@ def cache_root() -> Path:
     return Path(os.environ.get('XDG_CACHE_HOME') or Path.home() / '.cache') / 'yugioh-ai' / 'board-sim'
 
 
+def check_origin(url: str) -> None:
+    try:
+        parts = urllib.parse.urlsplit(url)
+        allowed = (parts.scheme, parts.netloc) in (('https', ENGINE_HOST), ('https', f'{ENGINE_HOST}:443'))
+    except ValueError:
+        allowed = False
+    if not allowed:
+        raise RouteError(f'エンジンの取得先が https://{ENGINE_HOST}/ ではありません: {url}')
+
+
+class SameOriginRedirect(urllib.request.HTTPRedirectHandler):
+    """同じ HTTPS オリジンの中のリダイレクトだけに従う。"""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: D102
+        check_origin(newurl)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
 def download(url: str) -> bytes:
+    check_origin(url)
     request = urllib.request.Request(url, headers={'User-Agent': 'board-sim-decode'})
-    with urllib.request.urlopen(request, timeout=60) as r:
+    with urllib.request.build_opener(SameOriginRedirect).open(request, timeout=60) as r:
+        length = r.headers.get('Content-Length')
+        if length is not None and not re.fullmatch(r'[0-9]{1,18}', length.strip()):
+            raise RouteError(f'Content-Length が不正です（{length[:40]!r}）: {url}')
+        expected = None if length is None else int(length)
+        if expected is not None and expected > MAX_ENGINE_FILE:
+            raise RouteError(f'エンジンのファイルが大きすぎます: {url}')
         data = r.read(MAX_ENGINE_FILE + 1)
-        expected = r.headers.get('Content-Length')
-    if expected and len(data) != int(expected):
-        raise OSError(f'途中で切れました: {url}')
     if len(data) > MAX_ENGINE_FILE:
         raise RouteError(f'エンジンのファイルが大きすぎます: {url}')
+    if expected is not None and len(data) != expected:
+        raise RouteError(f'途中で切れました（{len(data)} / {expected} バイト）: {url}')
     return data
 
 
-def ensure_engine(version: str, root: Path, offline: bool = False, get: Callable[[str], bytes] = download) -> Path:
-    """URL の版のエンジンを root/<版>/ に用意する。版は URL 由来なので、パスに使う前に形を確かめる。"""
-    if not re.fullmatch(r'\d{8}-[0-9a-f]{8}', version):
+def verify_engine(folder: Path, version: str) -> None:
+    """4 ファイルがそろい、登録済みの版なら SHA-256 も一致することを確かめる。"""
+    known = ENGINE_SHA256.get(version)
+    for name in ENGINE_FILES:
+        path = folder / name
+        try:
+            if not path.is_file():
+                raise RouteError(f'エンジン {version} の {name} がありません（{folder} を消すと取得し直します）')
+            if path.stat().st_size > MAX_ENGINE_FILE:
+                raise RouteError(f'エンジン {version} の {name} が大きすぎます')
+            if known:
+                with path.open('rb') as f:
+                    actual = hashlib.file_digest(f, 'sha256').hexdigest()
+                if actual != known[name]:
+                    raise RouteError(f'エンジン {version} の {name} の SHA-256 が登録値と違います（{actual}）。'
+                                     f'キャッシュが壊れた場合は {folder} を消すと取得し直します')
+        except OSError as e:
+            raise RouteError(f'エンジン {version} の {name} を読めません: {e}') from e
+
+
+def ensure_engine(version: str, root: Path, offline: bool = False, get: Callable[[str], bytes] = download,
+                  allow_unverified: bool = False) -> Path:
+    """URL の版のエンジンを root/<版>/ に用意する。版は URL 由来なので、パスに使う前に形を確かめる。
+
+    キャッシュも毎回検証する。取得したものは一時フォルダで 4 ファイルとも検証してから、フォルダごと改名して公開する。"""
+    if not re.fullmatch(r'[0-9]{8}-[0-9a-f]{8}', version, re.ASCII):
         raise RouteError(f'エンジンの版の書き方が未知です: {version!r}')
+    if version not in ENGINE_SHA256:
+        if not allow_unverified:
+            raise RouteError(f'エンジン {version} は SHA-256 が登録されていない版なので動かしません'
+                             '（サイトのコードを信頼して動かす場合だけ --allow-unverified-engine を付ける）')
+        print(f'[board-sim-decode] 警告: エンジン {version} は未登録の版で、SHA-256 を検証していません', file=sys.stderr)
     folder = root / version
-    if all((folder / f).is_file() for f in ENGINE_FILES):
+    if os.path.lexists(folder):
+        verify_engine(folder, version)
         return folder
     if offline:
         raise RouteError(f'エンジン {version} が {root} にありません（--offline なので取得しません）')
@@ -664,21 +761,39 @@ def ensure_engine(version: str, root: Path, offline: bool = False, get: Callable
     try:
         root.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=root, prefix='.part-') as temp:
+            part = Path(temp) / version
+            part.mkdir()
             for f in ENGINE_FILES:
-                (Path(temp) / f).write_bytes(get(f'{ENGINE_URL}/{version}/{f}'))
-            folder.mkdir(exist_ok=True)
-            for f in ENGINE_FILES:
-                os.replace(Path(temp) / f, folder / f)
-    except (OSError, http.client.HTTPException) as e:  # URLError・HTTPError は OSError の一種
+                (part / f).write_bytes(get(f'{ENGINE_URL}/{version}/{f}'))
+            verify_engine(part, version)
+            try:
+                part.rename(folder)
+            except OSError:
+                if not folder.is_dir():
+                    raise
+                verify_engine(folder, version)  # 同時に動いた別のプロセスが先に公開した
+    except (OSError, ValueError, http.client.HTTPException) as e:  # URLError・HTTPError は OSError の一種
         raise RouteError(f'エンジン {version} を取得できません: {e}') from e
     return folder
 
 
+def is_u32(value: Any) -> bool:
+    return is_int(value) and 0 <= value < 1 << 32
+
+
 def load_ledger(folder: Path) -> list:
+    """サイトのカード台帳。[カード番号, 同名扱いの元, 種類, 名前, 実装済みか(0/1)] の配列。"""
     try:
-        return json.loads((folder / 'cards.json').read_text(encoding='utf-8'))
-    except (OSError, ValueError) as e:
+        rows = json.loads((folder / 'cards.json').read_text(encoding='utf-8'))
+    except (OSError, ValueError, RecursionError) as e:
         raise RouteError(f'エンジンのカード台帳を読めません: {e}') from e
+    if not isinstance(rows, list) or not rows:
+        raise RouteError('エンジンのカード台帳が、空でない配列ではありません')
+    for i, row in enumerate(rows):
+        if not (isinstance(row, list) and len(row) == 5 and all(map(is_u32, row[:3])) and isinstance(row[3], str)
+                and not re.search('[\ud800-\udfff]', row[3]) and is_int(row[4]) and row[4] in (0, 1)):
+            raise RouteError(f'エンジンのカード台帳の {i} 行目が不正です: {row!r:.200}')
+    return rows
 
 
 def engine_input(share: dict, cards: Cards) -> dict:
@@ -694,20 +809,129 @@ def engine_input(share: dict, cards: Cards) -> dict:
     return {'deck': piled(deck), 'hand': piled(share['hand']), 'extra': piled(share['extra']), 'route': share['route']}
 
 
-def run_engine(folder: Path, payload: dict) -> dict:
+def sandbox_commands(node: str, folder: Path) -> list[list[str]]:
+    """通信を OS のレベルで断つ起動のしかたの候補。上から順に試す。"""
+    # bwrap は必要なファイルだけを見せるので、/run などの UNIX ソケット（ネットワーク名前空間では隔離されない）にも届かない
+    shown = [x for path in ('/usr', '/lib', '/lib64', '/etc/ld.so.cache') for x in ('--ro-bind-try', path, path)]
+    shown += [x for path in (node, str(folder), str(REPLAY)) for x in ('--ro-bind', path, path)]
+    return [['bwrap', '--unshare-all', '--die-with-parent', *shown, '--proc', '/proc', '--dev', '/dev', '--'],
+            # unshare ではファイルが全部見えるので、docker.sock などのある /run だけは隠す
+            ['unshare', '--net', '--mount', '--map-root-user', '--', 'sh', '-c', 'mount -t tmpfs none /run && exec "$@"', 'sh']]
+
+
+def find_sandbox(node: str, folder: Path) -> Optional[list[str]]:
+    """実際にネットワーク名前空間が分かれる起動のしかたを返す。無ければ None。
+
+    隔離できなくても正常終了する道具がある（例: 制限された環境の systemd-run --user -p PrivateNetwork=yes）ので、終了コードだけでは信用しない。"""
+    try:
+        host = os.readlink('/proc/self/ns/net')
+    except OSError:
+        return None
+    probe = 'import { readlinkSync } from "node:fs"; process.stdout.write(readlinkSync("/proc/self/ns/net"))'
+    for command in sandbox_commands(node, folder):
+        tool = shutil.which(command[0])
+        if not tool:
+            continue
+        prefix = [tool, *command[1:]]
+        try:
+            done = subprocess.run([*prefix, node, '--input-type=module', '-e', probe], stdin=subprocess.DEVNULL, capture_output=True,
+                                  text=True, errors='replace', timeout=20, env={'PATH': os.environ.get('PATH', '')})
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+        if done.returncode == 0 and re.fullmatch(r'net:\[[0-9]+\]', done.stdout) and done.stdout != host:
+            return prefix
+    return None
+
+
+def run_limited(command: list[str], data: bytes, timeout: float = REPLAY_TIMEOUT, limits: tuple[int, int] = (MAX_STDOUT, MAX_STDERR)) -> tuple[int, bytes, bytes]:
+    """コマンドを動かし、(終了コード, stdout, stderr) を返す。出力か時間が上限を超えたら、子孫ごと止めて RouteError。"""
+    deadline = time.monotonic() + timeout
+    with tempfile.TemporaryFile() as stdin:
+        stdin.write(data)
+        stdin.seek(0)
+        process = subprocess.Popen(command, stdin=stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True,
+                                   env={'PATH': os.environ.get('PATH', '')})
+    try:
+        outputs = (bytearray(), bytearray())
+        with selectors.DefaultSelector() as selector:
+            for pipe, out, limit, name in zip((process.stdout, process.stderr), outputs, limits, ('stdout', 'stderr')):
+                selector.register(pipe, selectors.EVENT_READ, (out, limit, name))
+            while selector.get_map():
+                ready = selector.select(max(0, deadline - time.monotonic()))
+                if time.monotonic() >= deadline:
+                    raise subprocess.TimeoutExpired(command[0], timeout)
+                for key, _ in ready:
+                    out, limit, name = key.data
+                    chunk = os.read(key.fd, min(65536, limit - len(out) + 1))
+                    if not chunk:
+                        selector.unregister(key.fileobj)
+                    out += chunk
+                    if len(out) > limit:
+                        raise RouteError(f'エンジンの再生の出力（{name}）が上限 {limit} バイトを超えました')
+        return process.wait(max(0, deadline - time.monotonic())), bytes(outputs[0]), bytes(outputs[1])
+    finally:
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+        process.wait()
+        process.stdout.close()
+        process.stderr.close()
+
+
+def parse_trace(data: bytes, responses: int) -> dict:
+    """再生の出力（board_sim_replay.mjs の JSON）を、使う前に型と構造まで確かめる。"""
+    def is_hex(value: Any) -> bool:
+        return isinstance(value, str) and re.fullmatch(r'(?:[0-9a-f]{2})*', value) is not None
+
+    def is_board(value: Any) -> bool:
+        return isinstance(value, list) and len(value) == 2 and all(
+            isinstance(side, dict) and set(side) == set(LOCATIONS.values()) and all(map(is_hex, side.values())) for side in value)
+
+    def is_step(step: Any) -> bool:
+        return (isinstance(step, dict) and set(step) == {'prompt', 'accepted', 'effects', 'board'}
+                and (step['prompt'] is None or is_hex(step['prompt'])) and isinstance(step['accepted'], bool)
+                and (is_board(step['board']) and step['prompt'] is not None if step['accepted'] else step['board'] is None)
+                and isinstance(step['effects'], list)
+                and all(isinstance(e, list) and len(e) == 3 and all(map(is_u32, e)) for e in step['effects']))
+
+    try:
+        trace = json.loads(data.decode('utf-8'))
+    except (ValueError, RecursionError) as e:
+        raise RouteError(f'エンジンの再生の出力を JSON として読めません: {e}') from e
+    if not isinstance(trace, dict) or not is_board(trace.get('initial')) or not isinstance(trace.get('steps'), list):
+        raise RouteError('エンジンの再生の出力の構造が不正です')
+    if len(trace['steps']) > responses:
+        raise RouteError(f'エンジンの再生の記録が応答より多くあります: {len(trace["steps"])} > {responses}')
+    for i, step in enumerate(trace['steps']):
+        if not is_step(step):
+            raise RouteError(f'エンジンの再生の出力の構造が不正です（応答 {i}）')
+    return trace
+
+
+def run_engine(folder: Path, payload: dict, allow_unisolated: bool = False) -> dict:
+    if len(payload['route']) > MAX_RESPONSES:
+        raise RouteError(f'手順の応答が多すぎます: {len(payload["route"])} 個（上限 {MAX_RESPONSES}）')
     node = shutil.which('node')
     if not node:
         raise RouteError('手順の再生に必要な Node.js（node）がありません')
-    # サイトから取得したコードを動かすので、読めるファイルを絞り、書き込みと子プロセスを禁じる（--permission は Node 22.13 以降。通信は制限されない）
-    flags = ['--permission', f'--allow-fs-read={folder.resolve()}', f'--allow-fs-read={REPLAY}']
+    # サイトから取得したコードを動かすので、通信は OS の隔離で断ち、さらに Node の --permission（22.13 以降）で
+    # 読めるファイルを絞り、書き込みと子プロセスを禁じる
+    node, folder = os.path.realpath(node), folder.resolve()
+    sandbox = find_sandbox(node, folder)
+    if sandbox is None:
+        if not allow_unisolated:
+            raise RouteError('通信を隔離して再生する手段（bwrap か unshare --net）がこの環境で使えないので、再生しません'
+                             '（隔離なしで動かす場合だけ --allow-unisolated-replay を付ける）')
+        print('[board-sim-decode] 警告: 通信を隔離せずに再生します', file=sys.stderr)
+    flags = ['--permission', f'--allow-fs-read={folder}', f'--allow-fs-read={REPLAY}']
     try:
-        done = subprocess.run([node, *flags, str(REPLAY), str(folder.resolve())], input=json.dumps(payload), capture_output=True,
-                              text=True, encoding='utf-8', timeout=120, env={'PATH': os.environ.get('PATH', '')})
+        code, out, err = run_limited([*(sandbox or []), node, *flags, str(REPLAY), str(folder)], json.dumps(payload).encode())
     except (OSError, subprocess.TimeoutExpired) as e:
         raise RouteError(f'エンジンを動かせません: {e}') from e
-    if done.returncode:
-        raise RouteError(f'エンジンの再生が失敗しました（終了コード {done.returncode}）: {done.stderr.strip()[-800:]}')
-    return json.loads(done.stdout)
+    if code:
+        raise RouteError(f'エンジンの再生が失敗しました（終了コード {code}）: {err.decode("utf-8", "replace").strip()[-800:]}')
+    return parse_trace(out, len(payload['route']))
 
 
 # --- 出力 ---
@@ -801,6 +1025,10 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument('--cdb', metavar='PATH', help='カード名に使う cards.cdb（既定: 自動で探す）')
     parser.add_argument('--engine-dir', metavar='DIR', type=Path, help='エンジンの置き場（既定: ~/.cache/yugioh-ai/board-sim）')
     parser.add_argument('--offline', action='store_true', help='エンジンをサイトから取得しない')
+    parser.add_argument('--allow-unverified-engine', action='store_true',
+                        help='SHA-256 が登録されていない版のエンジンも取得して動かす（サイトのコードを無検証で信頼する）')
+    parser.add_argument('--allow-unisolated-replay', action='store_true',
+                        help='通信を隔離できない環境でも再生する（取得したコードが通信できる状態になる）')
     parser.add_argument('--no-replay', action='store_true', help='手順の意味を復元せず、生の応答列だけを出す')
     args = parser.parse_args(argv)
 
@@ -824,9 +1052,11 @@ def main(argv: Optional[list[str]] = None) -> int:
         route = {'status': 'skipped'}
     else:
         try:
-            folder = ensure_engine(share['engine_version'], args.engine_dir or cache_root(), args.offline)
+            folder = ensure_engine(share['engine_version'], args.engine_dir or cache_root(), args.offline,
+                                   allow_unverified=args.allow_unverified_engine)
             cards = Cards(cdb, load_ledger(folder))
-            route = describe_trace(share['route'], run_engine(folder, engine_input(share, cards)), cards)
+            trace = run_engine(folder, engine_input(share, cards), args.allow_unisolated_replay)
+            route = describe_trace(share['route'], trace, cards)
             route['goal_reached'] = route['status'] == 'complete' and goal_reached(share, route['final_board'], cards)
         except RouteError as e:
             route = {'status': 'unresolved', 'error': str(e)}

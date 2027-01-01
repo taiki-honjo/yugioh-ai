@@ -12,12 +12,25 @@ const BUFFER = 65536;
 const LOCATIONS = { deck: 1, hand: 2, mzone: 4, szone: 8, grave: 16, removed: 32, extra: 64 };
 const DUMMY_DECK = 20; // 山札が尽きないように、サイトがデッキへ足す「不明なカード」の枚数
 
+const MAX_RESPONSES = 1000; // 公開サンプルの最大は 124（board_sim_decode.py と同じ）
+const MAX_OUTPUT = 15 * 1024 * 1024; // 盤面などの合計。board_sim_decode.py の stdout の上限 16 MiB に、JSON の記号の分を残す
+
 const dir = resolve(process.argv[2]);
 const input = JSON.parse(readFileSync(0, 'utf8'));
+if (!Array.isArray(input.route) || input.route.length > MAX_RESPONSES) throw new Error(`応答が多すぎる（上限 ${MAX_RESPONSES}）`);
 const { default: createEngine } = await import(pathToFileURL(`${dir}/search_engine.mjs`).href);
 const M = await createEngine({ wasmBinary: readFileSync(`${dir}/search_engine.wasm`), print: () => {}, printErr: console.error });
 const view = () => new DataView(M.HEAPU8.buffer);
-const hex = (ptr, size) => Buffer.from(M.HEAPU8.slice(ptr, ptr + size)).toString('hex');
+let written = 0;
+const spend = (size) => {
+  written += size;
+  if (written > MAX_OUTPUT) throw new Error(`盤面の出力が大きすぎる（上限 ${MAX_OUTPUT} バイト）`);
+};
+const hex = (ptr, size) => {
+  if (size > BUFFER) throw new Error(`エンジンの出力が大きすぎる: ${size}`);
+  spend(size * 2);
+  return Buffer.from(M.HEAPU8.slice(ptr, ptr + size)).toString('hex');
+};
 
 const defsFile = readFileSync(`${dir}/defs.bin`);
 const defsPtr = M._malloc(defsFile.length);
@@ -65,7 +78,8 @@ const respond = (answer) => {
 const recordsEffects = !!M._se_used_effects_record;
 M._se_used_effects_record?.(1);
 const usedEffects = () => {
-  const count = M._se_used_effects?.(buffer, BUFFER / 16) ?? 0;
+  const count = Math.min(M._se_used_effects?.(buffer, BUFFER / 16) ?? 0, BUFFER / 16);
+  spend(count * 36); // [u32, u32, u32] を十進で書いたときの最大
   return Array.from({ length: count }, (_, i) => [0, 4, 8].map((offset) => view().getUint32(buffer + i * 16 + offset, true)));
 };
 

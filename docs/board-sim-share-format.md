@@ -11,11 +11,25 @@ python3 scripts/board_sim_decode.py --json '<URL>' > route.json   # 対戦エン
 python3 scripts/board_sim_decode.py --ydk '<URL>' > deck.ydk
 ```
 
-**手順の意味の復元には Node.js 22.13 以降と、サイトのエンジン（約 18 MB）が必要。** エンジンは初回だけサイトから `~/.cache/yugioh-ai/board-sim/<版>/` へ取得する（`--offline` で禁止、`--engine-dir` で場所を変更）。取得したコードは Node の `--permission` で動かし、ファイルの書き込みと子プロセスを禁じるが、通信は制限できない。デッキ・初手・目標盤面と `--ydk` は Python だけで読める。
+**手順の意味の復元には Node.js 22.13 以降と、サイトのエンジン（約 18 MB）が必要。** エンジンは初回だけサイトから `~/.cache/yugioh-ai/board-sim/<版>/` へ取得する（`--offline` で禁止、`--engine-dir` で場所を変更）。デッキ・初手・目標盤面と `--ydk` は Python だけで読める。
 
 終了コードは、0 が成功、2 が壊れた入力・未知の形式、3 がデッキ等は読めたが手順を最後まで復元できなかった場合。3 のときも読めた部分と理由を出力する。
 
+### 取得したコードの扱い
+
+サイトの JavaScript と WASM を手元で動かすので、次の条件を満たさなければ再生せず、終了コード 3 にする。
+
+- **取得元**: `https://yazirusis.com/` だけ。ほかのオリジンへのリダイレクトは拒否する。
+- **SHA-256**: `ENGINE_SHA256` に登録した版だけを使い、取得時とキャッシュ利用時の両方で 4 ファイルすべてを照合する。登録は公開サンプルの再生で確かめた `20261229-e1b38a13` だけ。**それ以外の版で作られた URL は既定では再生しない。** サイトのコードを無検証で信頼するときだけ `--allow-unverified-engine` を付ける（登録済みの版の照合は、付けても省かない）。キャッシュが照合に合わないときは上書きせずに止まるので、表示されたフォルダを消すと取得し直す。
+- **通信の遮断**: `bwrap`、無ければ `unshare --net --map-root-user` でネットワークから切り離して Node.js を動かす。起動のたびに、ネットワーク名前空間が本当に分かれたことを確かめる。どちらも使えなければ動かさない。隔離なしで動かすときだけ `--allow-unisolated-replay` を付ける。
+  - Ubuntu 24.04 以降の既定の設定では、`unshare` は AppArmor に拒否される。`bwrap`（パッケージ `bubblewrap`）は、`/etc/apparmor.d/` に許可プロファイルがあれば使える。
+  - `bwrap` では必要なファイルしか見せない。`unshare` ではファイル全体が見え、UNIX ソケットは `/run` の下だけを隠す。
+- **ファイル**: Node の `--permission` で、読めるファイルをエンジンと補助スクリプトに絞り、書き込みと子プロセスを禁じる。
+- **上限**: 応答 1,000 個（公開サンプルの最大は 124）、再生 120 秒、stdout 16 MiB、stderr 1 MiB。超えたら止める。WASM が使うメモリの量そのものには上限を設けていない。
+
 ## 外側
+
+入力が URL の形（`://` か `?` を含む）なら `d=` は必須。URL でなければ、`d=...` か中身だけの文字列を受け付ける。
 
 `d` = base64url（`=` なし）← raw deflate（zlib ヘッダなし）← MessagePack の 8 要素の配列。
 
@@ -46,6 +60,7 @@ python3 scripts/board_sim_decode.py --ydk '<URL>' > deck.ydk
 | 問い合わせ（MSG） | 応答 | 意味 |
 |---|---|---|
 | メインフェイズの行動（11） | `i<<16 \| n` | 種別 n の候補 i 番目。n: 0=召喚、1=特殊召喚、2=表示形式変更、3=モンスターをセット、4=魔法罠をセット、5=効果の発動。単独の 6=バトルへ、7=ターン終了 |
+| バトルフェイズの行動（10） | `i<<16 \| n` | n: 0=効果の発動、1=攻撃。単独の 2=メイン2へ、3=ターン終了 |
 | チェーン・誘発（16） | `i` / `-1` | 候補 i 番目を発動 / 発動しない |
 | カード選択（15）、リリース（20） | `[個数, 番号...]` / `-1` | 素材・コスト・対象・サーチ先など / 選ばない |
 | 1 枚ずつ選ぶ・外す（26） | `[1, 番号]` / `-1` | 番号は「未選択の候補、選択済み」の通し番号 / 終える |
@@ -58,7 +73,7 @@ python3 scripts/board_sim_decode.py --ydk '<URL>' > deck.ydk
 | カウンター（22） | u16 の列 | カードごとの個数 |
 | 種族・属性・カード名の宣言（140〜142） | 値 | ビット値、カード番号 |
 
-20、22、24、25、140〜143 とバトルフェイズ（10）は公開サンプルに出てこず、ygopro-core の仕様に合わせた実装で、実データでは未確認。表に無い問い合わせ、範囲外の番号、エンジンが受け付けなかった応答があれば、そこで止めて終了コード 3 にする。
+20、22、24、25、140〜143 とバトルフェイズ（10）は公開サンプルに出てこず、ygopro-core の仕様に合わせた実装で、実データでは未確認。表に無い問い合わせ、範囲外の番号、選べない行動やゾーン、エンジンが受け付けなかった応答、未対応の列（魔法罠の列 6・7＝旧ルールのＰゾーン）があれば、そこで止めて終了コード 3 にする。
 
 再生の条件はサイトと同じ: 先攻 1 ターン目だけ、ドローなし、相手は何もしない。初手を抜いた残りデッキは URL の並び順。ドローしたカードと、エンジンが未対応のカードは「不明なカード」（番号 0）になる。
 
@@ -67,8 +82,29 @@ python3 scripts/board_sim_decode.py --ydk '<URL>' > deck.ydk
 - `deck.main` / `deck.extra` / `hand` / `goal.*`: `{code, name}` の配列。ゾーン指定があれば `goal.field[]` に `zone` と `zone_name`
 - `route.status`: `complete` / `failed`（途中まで） / `unresolved`（再生できず） / `skipped`（`--no-replay`） / `none`（手順なし）
 - `route.raw`: 要素 7 そのまま。`route.goal_reached`: 最終盤面が目標を満たすか
-- `route.responses[]`: 応答ごとの `response`（元の値）、`prompt`、`action`（選んだカードの番号・持ち主・場所・列まで解決済み）、`candidates`（その時点の全候補）、`step`
+- `route.responses[]`: 応答ごとの `response`（元の値）、`prompt`、`action`（選んだカードの番号・持ち主・場所・列まで解決済み）、`candidates`（その時点の候補。下の表）、`step`
 - `route.steps[]`: 人から見た一つの操作。`title`、`card`、`details`、`effects`（使った効果。`number` は ①=1、Ｐ効果は +16）、`responses`（応答の番号）、`board`（操作後の盤面）
+
+`candidates` は `player`（答える側）と、問い合わせごとの次の項目を持つ。カードは `code`・`name`・`controller`・`location`・`sequence` を持ち、項目によって `description`（効果の説明番号）などが加わる。
+
+| MSG | `candidates` の項目 |
+|---|---|
+| 10 | `actions[]`（`command` は `activate` / `attack`、`card`、`response`。攻撃のカードは `direct_attack` 付き）、`can_main_phase_2`、`can_end_turn` |
+| 11 | `actions[]`（`command`、`card`、`response`）、`can_battle_phase`、`can_end_turn`、`can_shuffle_hand` |
+| 12、13 | `description`（12 は `card` も） |
+| 14、143 | `values[]` |
+| 15、20 | `cards[]`、`min`、`max`、`cancelable` |
+| 16 | `cards[]`（`description`、`forced` 付き） |
+| 18、24 | `places[]`（選べるゾーン。`controller`・`location`・`sequence`・`zone`）、`count`、`unavailable_mask`（元の 32 ビット。**立っているビットが選べない**。下位 16 ビットが `player` 側、上位が相手側で、それぞれ 0〜6=モンスター、8〜12=魔法罠、13=フィールド、14・15=旧ルールのＰゾーン） |
+| 19 | `code`、`choices`（選べる表示形式のビット和） |
+| 22 | `cards[]`（`counter` は載っている個数）、`counter`（種類）、`count`（取り除く合計） |
+| 23 | `cards[]`・`mandatory[]`（`sum` は合計に使う値）、`sum`、`min`、`max`、`mode`（0=枚数の範囲内でちょうど、1=合計以上） |
+| 25 | `cards[]` |
+| 26 | `cards[]`（未選択）、`selected[]`（選択済み）、`min`、`max`、`finishable`、`cancelable` |
+| 140、141 | `count`、`choices`（選べる種族・属性のビット和） |
+| 142 | なし（宣言できるカードの条件は出力しない） |
+
+X 素材のカードには `overlay`（常に `true`）と `overlay_sequence`（何番目の素材か）が付く。`places` は 14・15 のビットを含まない。候補カードの表示形式やリリース数など、ここに無い値は出力しない。
 
 ## 別のエンジンで再現するときの注意
 
