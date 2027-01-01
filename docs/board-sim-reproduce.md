@@ -74,6 +74,8 @@ WORK=... scripts/docker/probe_container.sh "$PWD/scripts/board_sim_reproduce.py"
 
 ### Phase 3（手本への取り込み）の受け入れ条件
 
+次の条件での打ち直しと書き出しは [board-sim-to-demo.md](board-sim-to-demo.md) のツールで行う。
+
 `record` があることは「目標盤面に届き、同じ手順で再生できる」ことだけを示し、サイトと同じ盤面だったことは示さない。次をすべて満たす記録だけを手本の候補にする。
 
 1. 終了コードが 0 で、`record` がある。
