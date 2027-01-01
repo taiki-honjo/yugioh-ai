@@ -3,6 +3,10 @@
 //   node board_sim_search.mjs <エンジンのフォルダ>  < {"deck":[..],"hand":[..],"extra":[..],"goal":{"field":[..],"hand":[..],"grave":[..],"removed":[..]},
 //        "zones":null|[..],"monsters":[..],"timeout_ms":60000,"max_nodes":0,"max_iterations":0}
 //
+// 省略できる "opponent":{"deck":[..],"hand":[..],"extra":[..]}（相手に持たせるカード）と "prefix":[応答..]（相手の応答も含む）を付けると、
+// 初手からではなく、prefix を入れ終えた局面から探す（board_sim_interrupt_eval.py 用）。このとき筋書きは初手からのものしか作れないので使わない。
+// 探索中の相手への問い合わせはエンジンが自分で答え（発動できるものは使わない）、見つけた手順には自分の応答だけが入る。
+//
 // deck・hand・extra は再生（board_sim_replay.mjs）と同じ積み方（deck は初手を抜いた残り、未対応のカードは 0）。monsters は目標の場のうちモンスターの番号。
 // max_nodes と max_iterations は 0 なら上限なし。出力は {"status":"found"|"not_found"|"timeout"|"error","routes":[手順の候補...],...} の JSON。
 // 候補が本当に目標を満たすかは、board_sim_search.py が別に再生して確かめる。
@@ -49,6 +53,15 @@ need(input.goal && GROUPS.every((g) => isCodes(input.goal[g], 75)) && GROUPS.som
 need(input.zones === null || (isCodes(input.zones, 13) && input.zones.length === input.goal.field.length && input.zones.every((z) => z <= 12)), 'zones');
 need(isCount(input.timeout_ms, MAX_TIMEOUT_MS) && input.timeout_ms > 0, 'timeout_ms');
 need(isCount(input.max_nodes, Number.MAX_SAFE_INTEGER) && isCount(input.max_iterations, Number.MAX_SAFE_INTEGER), 'max_nodes・max_iterations');
+
+const opponent = [['deck', 55], ['hand', 5], ['extra', 15]].map(([name, size]) => {
+  const codes = input.opponent?.[name] ?? [];
+  need(isCodes(codes, size), `opponent.${name}`);
+  return [...codes, ...Array(size - codes.length).fill(0)];
+});
+const prefix = input.prefix ?? null;
+need(prefix === null || (Array.isArray(prefix) && prefix.length <= MAX_RESPONSES && prefix.every((r) => Number.isInteger(r)
+  || (Array.isArray(r) && r.length && r.every((v) => isCount(v, 255))))), 'prefix');
 
 // WASM のメモリに上限を掛ける（超えるとエンジンの確保が失敗する）。探索と筋書き作りは別の実体なので、呼ぶ前に上限を切り替える
 let memoryCap = SEARCH_MEMORY_MB;
@@ -128,13 +141,19 @@ function planGoal() {
 
 function beginSearch(engine, combinations) {
   const { M, defs } = engine;
-  const piles = [[...input.deck, ...Array(DUMMY_DECK).fill(0)], input.hand, input.extra, Array(55).fill(0), Array(5).fill(0), Array(15).fill(0)];
+  const piles = [[...input.deck, ...Array(DUMMY_DECK).fill(0)], input.hand, input.extra, ...opponent];
   const args = piles.flatMap((codes) => [engine.u16(codes), codes.length]);
   const state = engine.alloc(M._se_state_size());
   if (!M._se_init(defs, state, 8000, 0, ...args, 0)) throw new Error('エンジンが盤面を作れなかった');
   M._se_set_random_first(state, 1);
   M._se_set_halt_turn_end(state, 1);
   M._se_run(defs, state);
+  for (const [i, answer] of (prefix ?? []).entries()) {
+    const ptr = typeof answer === 'number' ? 0 : engine.bytes(answer);
+    const ok = ptr ? M._se_respond_bytes(defs, state, ptr, answer.length) : M._se_respond_int(defs, state, answer);
+    if (ptr) M._free(ptr);
+    if (!ok) throw new Error(`探索を始める局面を作れません: 応答 ${i} を受け付けない`);
+  }
   const goal = searchGoal(), rows = engine.u32(goal.flat());
   const run = M._sew_search_begin(defs, state, FLAGS, combinations, 8, 2, 1, SEARCH_MEMORY, 1, rows, goal.length, rows, 0);
   [state, rows, ...args.filter((_, i) => i % 2 === 0)].forEach((ptr) => M._free(ptr));
@@ -255,8 +274,9 @@ async function makePlan(seconds) {
 try {
   const engine = await Engine.create();
   const total = input.timeout_ms / 1000;
-  let finished = search(engine, total * FIRST_SHARE);
-  if (!finished && !overLimit() && left() > 0.05) {
+  if (prefix) out.plan = 'skipped';
+  let finished = search(engine, prefix ? total : total * FIRST_SHARE);
+  if (!prefix && !finished && !overLimit() && left() > 0.05) {
     const steps = await makePlan(Math.min(left(), total * PLAN_SHARE));
     if (steps?.length) for (const pass of passes) { pass.steps = steps; pass.done = false; }
     finished = search(engine, left());

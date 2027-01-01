@@ -3,6 +3,9 @@
 //
 //   node board_sim_replay.mjs <エンジンのフォルダ>  < {"deck":[..],"hand":[..],"extra":[..],"route":[..]}
 //
+// 省略できる "opponent":{"deck":[..],"hand":[..],"extra":[..]} は、相手に持たせるカード（足りない分は不明なカード）。付けたときの route には、
+// 相手への問い合わせの応答も順に入れる（board_sim_interrupt_eval.py 用）。
+//
 // 呼び出しの手順と構造体の並びは、サイトの search.worker（2026-12-31 版）に合わせている。
 import { readFileSync, readlinkSync } from 'node:fs';
 import { resolve } from 'node:path';
@@ -49,7 +52,12 @@ const defs = M._se_defs_load(defsPtr, defsFile.length, message, 512);
 if (!defs) throw new Error(`defs.bin を読めない: ${M.UTF8ToString(message)}`);
 
 const buffer = M._malloc(BUFFER);
-const piles = [[...input.deck, ...Array(DUMMY_DECK).fill(0)], input.hand, input.extra, Array(55).fill(0), Array(5).fill(0), Array(15).fill(0)]
+const opponent = [['deck', 55], ['hand', 5], ['extra', 15]].map(([name, size]) => {
+  const codes = input.opponent?.[name] ?? [];
+  if (!Array.isArray(codes) || codes.length > size) throw new Error(`相手の ${name} が不正です`);
+  return [...codes, ...Array(size - codes.length).fill(0)];
+});
+const piles = [[...input.deck, ...Array(DUMMY_DECK).fill(0)], input.hand, input.extra, ...opponent]
   .flatMap((codes) => {
     const ptr = M._malloc(Math.max(2, codes.length * 2));
     codes.forEach((code, i) => {

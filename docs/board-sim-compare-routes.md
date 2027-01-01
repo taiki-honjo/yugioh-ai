@@ -5,7 +5,7 @@
 - ツール: [scripts/board_sim_compare_routes.py](../scripts/board_sim_compare_routes.py)
 - テスト: [tests/test_board_sim_compare_routes.py](../tests/test_board_sim_compare_routes.py)（エンジン不要）
 
-**測るのは「撃たれ得る場面（被弾窓）の数」と「手順の構造」だけ（Phase 5a）。** 相手は常にパスする。撃たれた後に立て直せるか、最終盤面がどこまで残るかは調べない。窓が少ない手順が、撃たれた後も強いとは限らない。
+**測るのは「撃たれ得る場面（被弾窓）の数」と「手順の構造」だけ（Phase 5a）。** 相手は常にパスする。撃たれた後に立て直せるかは [board-sim-interrupt-eval.md](board-sim-interrupt-eval.md)（Phase 5b）で調べる。窓が少ない手順が、撃たれた後も強いとは限らない。
 
 ## 使い方
 
