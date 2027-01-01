@@ -29,6 +29,7 @@ SUITE: dict[str, dict[str, str]] = {
     'test_board_sim_collect_failures': {},
     'test_board_sim_decode': {},
     'test_board_sim_reproduce': {},
+    'test_board_sim_search': {},
     'test_board_sim_to_demo': {},
     'test_ckpt_verify_pack': {'Verify': JAX},
     'test_disruption_audit': {'RealDataTest': '未追跡のカード DB と対局記録が必要'},

@@ -101,6 +101,10 @@ class RouteError(RuntimeError):
     """デッキなどは読めたが、手順を復元できない。"""
 
 
+class EngineUnavailable(RouteError):
+    """入力によらず、この環境ではエンジンを動かせない（ファイルが無い・SHA-256 の不一致・Node.js や bwrap が無い）。"""
+
+
 # --- d= の外側: base64url → raw deflate → MessagePack ---
 
 def unpack_msgpack(data: bytes) -> Any:
@@ -946,22 +950,22 @@ def engine_input(share: dict, cards: Cards) -> dict:
     return {'deck': piled(deck), 'hand': piled(share['hand']), 'extra': piled(share['extra']), 'route': share['route']}
 
 
-def sandbox_commands(node: str, folder: Path) -> list[list[str]]:
+def sandbox_commands(node: str, folder: Path, script: Path = REPLAY) -> list[list[str]]:
     """通信とホストの UNIX ソケットを OS レベルで断つ起動のしかた（bwrap のみ）。"""
     # bwrap は必要なファイルだけを見せるので、/run や他パスの UNIX ソケット（ネットワーク名前空間では隔離されない）にも届かない
     shown = [x for path in ('/usr', '/lib', '/lib64', '/etc/ld.so.cache') for x in ('--ro-bind-try', path, path)]
-    shown += [x for path in (node, str(folder), str(REPLAY)) for x in ('--ro-bind', path, path)]
+    shown += [x for path in (node, str(folder), str(script)) for x in ('--ro-bind', path, path)]
     return [['bwrap', '--unshare-all', '--die-with-parent', *shown, '--proc', '/proc', '--dev', '/dev', '--']]
 
 
-def find_sandbox(node: str, folder: Path) -> Optional[list[str]]:
+def find_sandbox(node: str, folder: Path, script: Path = REPLAY) -> Optional[list[str]]:
     """実際にネットワーク名前空間が分かれる起動のしかたを返す。無ければ None。"""
     try:
         host = os.readlink('/proc/self/ns/net')
     except OSError:
         return None
     probe = 'import { readlinkSync } from "node:fs"; process.stdout.write(readlinkSync("/proc/self/ns/net"))'
-    for command in sandbox_commands(node, folder):
+    for command in sandbox_commands(node, folder, script):
         tool = shutil.which(command[0])
         if not tool:
             continue
@@ -1044,38 +1048,46 @@ def parse_trace(data: bytes, responses: int) -> dict:
     return trace
 
 
-def run_engine(folder: Path, payload: dict, allow_unisolated: bool = False, version: Optional[str] = None) -> dict:
-    if len(payload['route']) > MAX_RESPONSES:
-        raise RouteError(f'手順の応答が多すぎます: {len(payload["route"])} 個（上限 {MAX_RESPONSES}）')
+def run_isolated(folder: Path, version: str, script: Path, payload: dict, allow_unisolated: bool = False, timeout: float = REPLAY_TIMEOUT,
+                 limits: tuple[int, int] = (MAX_STDOUT, MAX_STDERR)) -> tuple[int, bytes, bytes]:
+    """検証済みのエンジンと補助スクリプト（.mjs）だけを見せ、通信を断って Node.js を動かす。(終了コード, stdout, stderr) を返す。"""
     node = shutil.which('node')
     if not node:
-        raise RouteError('手順の再生に必要な Node.js（node）がありません')
+        raise EngineUnavailable('エンジンを動かすのに必要な Node.js（node）がありません')
     # 共有キャッシュの書き換え（TOCTOU）を防ぐため、検証済みの 4 ファイルを毎回このプロセス専用の 0700 一時フォルダへ複写してから渡す
-    blobs = verify_engine(folder, version if version is not None else folder.name)
+    try:
+        blobs = verify_engine(folder, version)
+    except RouteError as e:
+        raise EngineUnavailable(str(e)) from e
     node = os.path.realpath(node)
     with tempfile.TemporaryDirectory(prefix='board-sim-engine-') as staged_dir:
         staged = Path(staged_dir).resolve()
         for name, raw in blobs.items():
             (staged / name).write_bytes(raw)
-        sandbox = find_sandbox(node, staged)
+        sandbox = find_sandbox(node, staged, script)
         if sandbox is None:
             if not allow_unisolated:
-                raise RouteError('通信を隔離して再生する手段（bwrap）がこの環境で使えないので、再生しません'
-                                 '（隔離なしで動かす場合だけ --allow-unisolated-replay を付ける）')
+                raise EngineUnavailable('通信を隔離する手段（bwrap）がこの環境で使えないので、エンジンを動かしません'
+                                        '（手順の再生だけは、board_sim_decode.py の --allow-unisolated-replay で隔離なしでも動かせる）')
             print('[board-sim-decode] 警告: 通信を隔離せずに再生します', file=sys.stderr)
         extra_env: dict[str, str] = {}
-        flags = ['--permission', f'--allow-fs-read={staged}', f'--allow-fs-read={REPLAY}']
+        flags = ['--permission', f'--allow-fs-read={staged}', f'--allow-fs-read={script}']
         if sandbox is not None:
             try:
                 extra_env['BOARD_SIM_HOST_NET_NS'] = os.readlink('/proc/self/ns/net')
                 flags.append('--allow-fs-read=/proc/self/ns/net')
             except OSError as e:
-                raise RouteError(f'ネットワーク名前空間を確認できません: {e}') from e
-        try:
-            code, out, err = run_limited([*(sandbox or []), node, *flags, str(REPLAY), str(staged)],
-                                         json.dumps(payload).encode(), extra_env=extra_env)
-        except (OSError, subprocess.TimeoutExpired) as e:
-            raise RouteError(f'エンジンを動かせません: {e}') from e
+                raise EngineUnavailable(f'ネットワーク名前空間を確認できません: {e}') from e
+        return run_limited([*(sandbox or []), node, *flags, str(script), str(staged)], json.dumps(payload).encode(), timeout, limits, extra_env)
+
+
+def run_engine(folder: Path, payload: dict, allow_unisolated: bool = False, version: Optional[str] = None) -> dict:
+    if len(payload['route']) > MAX_RESPONSES:
+        raise RouteError(f'手順の応答が多すぎます: {len(payload["route"])} 個（上限 {MAX_RESPONSES}）')
+    try:
+        code, out, err = run_isolated(folder, version if version is not None else folder.name, REPLAY, payload, allow_unisolated)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise RouteError(f'エンジンを動かせません: {e}') from e
     if code:
         raise RouteError(f'エンジンの再生が失敗しました（終了コード {code}）: {err.decode("utf-8", "replace").strip()[-800:]}')
     return parse_trace(out, len(payload['route']))

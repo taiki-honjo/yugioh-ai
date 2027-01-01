@@ -5,7 +5,7 @@
 - ツール: [scripts/board_sim_collect_failures.py](../scripts/board_sim_collect_failures.py)、デッキ別の設定: [scripts/board_sim_collect_decks.py](../scripts/board_sim_collect_decks.py)
 - テスト: [tests/test_board_sim_collect_failures.py](../tests/test_board_sim_collect_failures.py)（エンジン・モデル不要）
 
-作るのは問題の URL まで。サイトでの自動探索、見つけた手順の取り込みは含まない（取り込みは [board-sim-to-demo.md](board-sim-to-demo.md)）。
+作るのは問題の URL まで。自動探索は [board-sim-search.md](board-sim-search.md)、見つけた手順の取り込みは [board-sim-to-demo.md](board-sim-to-demo.md)。
 
 ## 使い方
 
