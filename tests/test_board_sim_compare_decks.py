@@ -467,10 +467,37 @@ class SampleTest(Base):
         self.assertIn('summary.json', self.sample(want=2))
         self.assertEqual((self.out / 'summary.json').read_text(encoding='utf-8'), '先客')
         (self.out / 'summary.json').unlink()
-        with mock.patch.object(B, 'own_summary', return_value=False):
+        with mock.patch.object(B, 'own_summary', return_value=None):
             self.write('out/summary.json', '先客')  # 確かめた直後に作られた
             self.assertIn('途中で作られた', self.sample('--resume', want=2))
         self.assertEqual((self.out / 'summary.json').read_text(encoding='utf-8'), '先客')
+        # ハードリンクされた summary.json も置き換えない
+        (self.out / 'summary.json').unlink()
+        other = self.write('linked-summary.json', {'schema': B.SUMMARY_SCHEMA})
+        os.link(other, self.out / 'summary.json')
+        self.assertIn('単独の通常ファイル', self.sample('--resume', want=2))
+        (self.out / 'summary.json').unlink()
+        # 探索中に同じ schema のファイルが置かれても上書きしない
+        self.assertIn('未処理が', self.sample('--max-questions', 1, out=self.d / 'mid', want=1))
+        real_solve = self.answer
+
+        def drop_summary(share):
+            (self.d / 'mid/summary.json').write_text(json.dumps({'schema': B.SUMMARY_SCHEMA}), encoding='utf-8')
+            return real_solve(share)
+        self.answer = drop_summary
+        self.assertIn('途中で作られた', self.sample('--resume', out=self.d / 'mid', want=2))
+
+    def test_interrupted_cap_is_not_counted_in_budgets(self):
+        rows = [{'id': 'a', 'status': 'found', 'budget': {'timeout': 15.0, 'max_nodes': 0, 'max_iterations': 0}},
+                {'id': 'b', 'status': 'error', 'reason': 'interrupted', 'budget': {'timeout': 99.0, 'max_nodes': 0, 'max_iterations': 0}},
+                {'id': 'c', 'status': 'out_of_scope', 'budget': {'timeout': 88.0, 'max_nodes': 0, 'max_iterations': 0}}]
+        self.assertEqual(B.used_budgets(rows, 'x'), [{'budget': {'timeout': 15.0, 'max_nodes': 0, 'max_iterations': 0}, 'questions': 1}])
+
+    def test_assert_frozenset_starter_falls_back(self):
+        def strict_starter(hand):
+            assert isinstance(hand, frozenset)
+            return STARTER in hand
+        self.assertEqual(B.relevant_cards(strict_starter, {STARTER, 1002, 1003}, 'test'), {STARTER, 1002, 1003})
 
     def test_tampered_records(self):
         self.answer = lambda share: 'found'
