@@ -5,7 +5,7 @@
     "$PWD/scripts/board_sim_compare_routes.py" a.json b.json [--traps default|all|default,impulse,...] [--out $WORK/compare.json]
 
 入力は board_sim_decode.py --json の出力か、board_sim_search.py の routes/<id>.json。再現の規則は board_sim_reproduce.py と同じで、相手は
-常にパスする。エンジンが相手に示した合法手から被弾窓を実測し、召喚・サーチ・ドローはエンジンの移動の記録から数える。撃たれた後に
+常にパスする。被弾窓はエンジンが相手に示した合法手から実測し、召喚・サーチ・ドローはエンジンの成功イベント（ニビルやドロールが見るものと同じ）で数える。撃たれた後に
 立て直せるかは調べない。指標の意味と制約は docs/board-sim-compare-routes.md。
 
 終了コード: 0=全部の手順を測れた、1=再現できない手順がある（--out は書かない）、2=入力・出力先の誤り、3=エンジンが無い・カードが未収録。
@@ -14,18 +14,21 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
+import contextlib
 import hashlib
 import json
+import os
 from pathlib import Path
 import sqlite3
 import sys
 import tempfile
-from typing import Any, Callable, Iterable, NamedTuple, Optional
+from typing import Any, Callable, Iterable, Iterator, NamedTuple, Optional
 import unicodedata
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import board_sim_decode as D  # noqa: E402
 import board_sim_reproduce as M  # noqa: E402
+import board_sim_search as S  # noqa: E402
 import board_sim_to_demo as T  # noqa: E402
 
 SCHEMA = 'board-sim-compare-routes/1'
@@ -41,7 +44,7 @@ class Trap(NamedTuple):
     extra: tuple[int, ...] = ()  # 同じく EX デッキ
 
 
-DRIVER = 49036338  # ＰＳＹフレーム・ドライバー
+DRIVER, LAMBDA = 49036338, 8802510  # ＰＳＹフレーム・ドライバー、ＰＳＹフレームロード・Λ
 # 汎用の S モンスター 5 種: ブラック・ローズ・ドラゴン、スターダスト・ドラゴン、フルール・ド・バロネス、氷結界の龍 トリシューラ、ヴァレルロード・Ｓ・ドラゴン
 SYNCHROS = (73580471, 44508094, 84815190, 52687916, 27548199)
 DEFAULT = {
@@ -57,15 +60,15 @@ OPTIONAL = {
 TRAPS = {**DEFAULT, **OPTIONAL}
 SINGLE = ('ash', 'ogre', 'veiler', 'imperm', 'harmonia')  # 比較に使う、1 回の妨害で終わる誘発
 
-# 自分の手札に残っても、自分の場にカード（γ はモンスター）があると手札から撃てないもの
+# 自分の手札に残っても、自分の場にカードがあると手札から撃てないもの（γ の条件は gamma_blocked）
 IMPERM = TRAPS['imperm'].code
 NEEDS_EMPTY_FIELD = {TRAPS['fuwalos'].code, 84192580, 87126721, IMPERM}  # フワロス・プルリア・ニャルス・無限泡影
-NEEDS_NO_MONSTER = {TRAPS['gamma'].code}
+GAMMA = TRAPS['gamma'].code
 
 PHASES = {1: 'ドロー', 2: 'スタンバイ', 4: 'メイン1', 0x100: 'メイン2', 0x200: 'エンド'}  # ほかはバトルフェイズの中
 MOVE, DRAW = 1, 3                       # benchmark_events の種類（ほかはカードの公開）
-REASON_SPSUMMON = 0x800
-MZONE, FACEUP = 4, 5
+MZONE, GRAVE, FACEUP = 4, 16, 5
+MAIN_ZONES = 5
 NIBIRU_SUMMONS = 5
 
 SORT_KEYS = {
@@ -74,6 +77,42 @@ SORT_KEYS = {
     'single': f'主要な単発誘発（{"・".join(TRAPS[k].short for k in SINGLE)}）の窓の合計が少ない',
     'draws': '増Ｇ（特殊召喚の回数）とフワロス（デッキ・EX からの特殊召喚の回数）に引かせる枚数の合計が少ない',
     'remaining': 'ターン終了時に、撃てる誘発が自分の手札に多く残る（手順の中で引いたカードは数えない）'}
+
+
+# エンジンの成功イベントを標準出力に書く仕掛け。エンジンが最初に読む utility.lua の後ろに足す。
+# カードの移動の記録（benchmark_events）には召喚・サーチの区切りが無く、再度召喚は現れもしないので、ニビル（c27204311.lua）・ドロール
+# （c94145021.lua）・増Ｇ（c23434538.lua）と同じイベントを、同じ種類の効果で受け取る。書き出すだけで、対局は何も変えない。
+# 1 イベントが 1 行: 印、種類、カードごとの「プレイヤー:元の場所:番号:モンスターか」。
+# utility.lua を読む時点では効果を登録できないので、最初のカードが効果を作るときに登録する。
+MARK = 'BOARD-SIM-EVENT'
+RECORDER = """
+do
+	local create=Effect.CreateEffect
+	local function watch(code,kind,player,from)
+		local e=Effect.GlobalEffect()
+		e:SetType(EFFECT_TYPE_FIELD+EFFECT_TYPE_CONTINUOUS)
+		e:SetCode(code)
+		e:SetOperation(function(_,tp,eg)
+			local row="%s "..kind
+			local tc=eg:GetFirst()
+			while tc do
+				row=row..string.format(" %%d:%%d:%%d:%%d",player(tc),from(tc),tc:GetOriginalCode(),tc:GetOriginalType()&TYPE_MONSTER)
+				tc=eg:GetNext()
+			end
+			print(row)
+		end)
+		Duel.RegisterEffect(e,0)
+	end
+	Effect.CreateEffect=function(...)
+		Effect.CreateEffect=create
+		watch(EVENT_SUMMON_SUCCESS,"summon",Card.GetSummonPlayer,Card.GetPreviousLocation)
+		watch(EVENT_SPSUMMON_SUCCESS,"special",Card.GetSummonPlayer,Card.GetSummonLocation)
+		watch(EVENT_TO_HAND,"hand",Card.GetControler,Card.GetPreviousLocation)
+		print("%s ready")
+		return create(...)
+	end
+end
+""" % (MARK, MARK)
 
 
 # --- 誘発の指定と、相手のデッキ ---
@@ -133,7 +172,7 @@ def check_start(s: dict, fixture: list[list[int]]) -> None:
 # --- 再生しながらの記録 ---
 
 class Tracker(M.Reproducer):
-    """照合と手の選び方は Reproducer のまま、相手に示された誘発と、カードの移動を記録する。
+    """照合と手の選び方は Reproducer のまま、相手に示された誘発と、召喚・サーチの成功イベントを記録する。
 
     手順の番号は、その時点で最後に照合した応答の手順。最初の応答より前は 0。"""
 
@@ -141,19 +180,33 @@ class Tracker(M.Reproducer):
         super().__init__(data, session, cards, emit)
         self.traps = {cards.canonical(TRAPS[k].code): k for k in traps}
         self.windows: dict[str, list[dict]] = {k: [] for k in traps}
-        self.events: list[dict] = []
+        self.events: list[dict] = []    # 自分の召喚・特殊召喚・デッキから手札に加えた処理。1 件が、エンジンの 1 イベント
+        self.operations: list[list] = []  # 自分の選択: [応答の番号, 中身]。中身に選択肢の番号は含まない
         self.step_now = 0
-        self.seen = 0  # 読み終えた移動の記録の数
+        self.seen = self.moved = self.heard = 0  # 読み終えた公開記録の数、そのうちの移動の数、読み終えた成功イベントの数
 
     def drain(self) -> None:
         new = self.session.events(self.seen)
         self.seen += len(new)
-        # 同時の召喚・サーチをまとめるための印: 最後に行った、メインフェイズの操作か発動
-        acts = [d['n'] for d in self.decisions if d['message'] in (*M.COMMAND_MESSAGES, 'select_chain') and d['sig'][0] != 'Cancel']
-        for kind, code, source, to, reason, _, link, link_player in new:
-            if kind in (MOVE, DRAW):
-                self.events.append({'kind': kind, 'code': code, 'from': source >> 8 & 255, 'to': to >> 8 & 255, 'controller': to & 255, 'position': to >> 24,
-                                    'reason': reason, 'step': self.step_now, 'group': (acts[-1] if acts else -1, link, link_player)})
+        self.moved += sum(row[0] in (MOVE, DRAW) for row in new)
+        heard = self.session.successes(self.heard)
+        self.heard += len(heard)
+        for e in heard:
+            # ドロールと同じく、自分が、デッキから加えたカードだけを見る
+            own = [c for c in e['cards'] if c['player'] == 0 and (e['kind'] != 'hand' or c['from'] == M.DECK)]
+            if own:
+                self.events.append({'kind': e['kind'], 'cards': own, 'step': self.step_now})
+
+    def record_operation(self, s: dict, a: dict, e: Optional[dict]) -> None:
+        """誘発を持たせた再生どうしで比べる、選択の中身。
+
+        相手のカードが違うと、関係のない選択肢が増減して番号がずれるので、番号は残さない。「チェーンしない」も、尋ねられる回数が変わり得るので除く。
+        場のカードは列まで、ほかの場所のカードは場所と番号だけを見る（手札などの並びは、操作の意味を変えない）。"""
+        if s['to_play'] != 0 or a['act'] == 'Cancel' and s['message'] == 'select_chain':
+            return
+        card = M.option_card(s, a)
+        place = card and [card['code'], card['controller'], card['location'], *([card['sequence']] if card['location'] in M.FIELD else []), card.get('overlay_sequence')]
+        self.operations.append([e and e['index'], [s['message'], M.sig(a), place, *(a.get(k, 0) for k in ('number', 'race', 'attribute'))]])
 
     def record_windows(self, s: dict) -> None:
         if s['to_play'] != 1 or s['turn_count'] != 1:
@@ -166,7 +219,7 @@ class Tracker(M.Reproducer):
         own = [d for d in self.decisions if d['to_play'] == 0 and d['sig'][0] != 'Cancel']
         chain = [{'code': c['code'], 'name': self.cards.name(c['code']), 'player': c['player']} for c in s['public_chain']]
         # 何も進んでいないのに、もう一度尋ねられたもの（パスの後の聞き直しなど）は、同じ窓に数える
-        state = [s['phase'], [(c['code'], c['player'], c['description']) for c in s['public_chain']], len(own), len(self.events)]
+        state = [s['phase'], [(c['code'], c['player'], c['description']) for c in s['public_chain']], len(own), self.moved, len(self.events)]
         for key, effects in offered.items():
             last = self.windows[key][-1] if self.windows[key] else None
             if last and last['state'] == state:
@@ -184,25 +237,89 @@ class Tracker(M.Reproducer):
         self.drain()
         self.record_windows(s)
         chosen = super().choose(s)
+        self.record_operation(s, chosen[0], chosen[2])
         if chosen[2]:
             self.step_now = chosen[2]['step']
         return chosen
 
     def result(self, s: dict, failure: Optional[dict]) -> dict:
         self.drain()
-        return {**super().result(s, failure), 'windows': self.windows, 'events': self.events}
+        return {**super().result(s, failure), 'windows': self.windows, 'events': self.events, 'operations': self.operations,
+                'gamma_blocked': gamma_blocked(s, self.cards)}
+
+
+def gamma_blocked(s: dict, cards: D.Cards) -> Optional[str]:
+    """自分の手札にγがあるとして、この盤面で発動できない理由（c38814750.lua の条件のうち、自分の盤面で決まるもの）。"""
+    own = [c for c in s['cards'] if c['controller'] == 0]
+    monsters = [c for c in own if c['location'] == MZONE]
+    if monsters and not any(cards.canonical(c['code']) == cards.canonical(LAMBDA) and c['position'] & FACEUP and not c.get('disabled') for c in monsters):
+        return '場にモンスターがいて撃てない'
+    sources = [*s['deck_codes'][0], *(c['code'] for c in own if c['location'] in (M.HAND, GRAVE))]
+    if cards.canonical(DRIVER) not in map(cards.canonical, sources):
+        return 'ドライバーが手札・デッキ・墓地に無く撃てない'
+    if sum(c['sequence'] < MAIN_ZONES for c in monsters) > MAIN_ZONES - 2:
+        return 'モンスターゾーンの空きが 2 つ無く撃てない'
+    return None
 
 
 def replay(data: dict, session: Any, cards: D.Cards, fixture: list[list[int]], traps: Iterable[str], emit: Callable[[dict], None] = lambda row: None) -> dict:
-    """1 局。session（snapshot・step・events・lua_errors）を差し替えれば、エンジンなしでも動く。"""
+    """1 局。session（snapshot・step・events・successes・lua_errors）を差し替えれば、エンジンなしでも動く。"""
     check_start(session.snapshot(), fixture)
     result = Tracker(data, session, cards, traps, emit).run()
     return {**result, 'lua_errors': session.lua_errors()}
 
 
+def parse_successes(text: str) -> tuple[list[dict], list[str]]:
+    """エンジンの標準出力 → (成功イベント、それ以外の行)。準備完了の行は、種類 ready のイベントになる。"""
+    events, others = [], []
+    for line in text.splitlines():
+        mark, _, rest = line.partition(' ')
+        if mark != MARK:
+            others.append(line)
+            continue
+        kind, *rows = rest.split(' ')
+        events.append({'kind': kind, 'cards': [dict(zip(('player', 'from', 'code'), map(int, r.split(':'))), monster=not r.endswith(':0')) for r in rows]})
+    return events, others
+
+
+def make_scripts(source: Path, folder: Path) -> None:
+    """カードスクリプトのフォルダの写し（中身はリンク）。utility.lua にだけ、イベントを書き出す仕掛けを足す。"""
+    folder.mkdir()
+    for entry in os.scandir(source):
+        if entry.name != 'utility.lua':
+            os.symlink(entry.path, folder / entry.name)
+    (folder / 'utility.lua').write_bytes((source / 'utility.lua').read_bytes() + RECORDER.encode())
+
+
 class Session(T.PlaySession):
+    """標準出力を一時フォルダのファイルに向け、そこから成功イベントを読む。1 局だけの子プロセス（run_isolated）の中で使う。"""
+
+    def __init__(self, fixture: list, make: dict, work: Path, root: Path):
+        self.heard: list[dict] = []
+        self.rest = b''  # まだ改行が来ていない分
+        path = work / 'engine.log'
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_APPEND, 0o600)
+        os.dup2(fd, 1)
+        os.close(fd)
+        self.log = open(path, 'rb')
+        super().__init__(fixture, make, work, root)
+        if [e['kind'] for e in self.successes(0)[:1]] != ['ready']:
+            raise RuntimeError('エンジンの成功イベントを記録する仕掛けが動いていません')
+
+    def script_parent(self, agent: Path, work: Path) -> Path:
+        make_scripts((agent / 'scripts/script').resolve(), work / 'script')
+        return work
+
     def events(self, start: int) -> list:
         return self.native.benchmark_events(start)
+
+    def successes(self, start: int) -> list[dict]:
+        text, _, self.rest = (self.rest + self.log.read()).rpartition(b'\n')
+        new, others = parse_successes(text.decode('utf-8', 'replace'))
+        self.heard += new
+        for line in others:
+            print(line, file=sys.stderr)
+        return self.heard[start:]
 
 
 def play(data: dict, fixture: list[list[int]], traps: list[str], seed: int, cards: D.Cards, root: Path) -> dict:
@@ -217,61 +334,33 @@ def play(data: dict, fixture: list[list[int]], traps: list[str], seed: int, card
 
 # --- 指標 ---
 
-def grouped(events: list[dict], wanted: Callable[[dict], bool]) -> list[list[dict]]:
-    """wanted に合う移動を、同時に起きたものごとにまとめる: 間にほかの移動が無く、同じ操作・同じ効果の処理の中で続いたもの。"""
-    groups: list[list[dict]] = []
-    before = None
-    for e in events:
-        if wanted(e):
-            if before is not None and before['group'] == e['group']:
-                groups[-1].append(e)
-            else:
-                groups.append([e])
-            before = e
-        else:
-            before = None
-    return groups
-
-
-def is_special(e: dict) -> bool:
-    return e['kind'] == MOVE and e['to'] == MZONE and e['from'] != MZONE and bool(e['reason'] & REASON_SPSUMMON)
-
-
-def is_normal(e: dict) -> bool:
-    """通常召喚（効果による召喚も含む）。エンジンは、移動の時点ではまだ「召喚」の理由を付けないので、手札から表側で出たことで見る。"""
-    return e['kind'] == MOVE and (e['from'], e['to']) == (M.HAND, MZONE) and bool(e['position'] & FACEUP) and not e['reason'] & REASON_SPSUMMON
-
-
-def is_search(e: dict) -> bool:
-    """自分がデッキからカードを手札に加えた（サーチかドロー）。"""
-    return e['controller'] == 0 and (e['kind'] == DRAW or e['kind'] == MOVE and (e['from'], e['to']) == (M.DECK, M.HAND))
-
-
 def structure(result: dict, hand_traps: dict[int, str], cards: D.Cards) -> dict:
-    """誘発を使わない指標。召喚・サーチはカードの移動の記録から、残った誘発は最後の盤面から数える。"""
+    """誘発を使わない指標。召喚・サーチは成功イベントから、残った誘発は最後の盤面から数える。"""
     events, board = result['events'], result['final_board']
-    summoned = [e for e in events if is_normal(e) or is_special(e)]
-    special, searches = grouped(events, is_special), grouped(events, is_search)
-    from_deck = [g for g in special if any(e['from'] in (M.DECK, M.EXTRA) for e in g)]
-    monsters = any(c['zone'] < 7 for c in board['field'])
+    normal, special, searches = ([e for e in events if e['kind'] == kind] for kind in ('summon', 'special', 'hand'))
+    summoned = [e['step'] for e in events if e['kind'] != 'hand' for _ in e['cards']]  # ニビルと同じく 1 体ずつ数える
+
+    def from_deck(e: dict) -> int:
+        """フワロスと同じ条件の体数: デッキか EX から特殊召喚した、元々がモンスターのカード。"""
+        return sum(c['monster'] and c['from'] in (M.DECK, M.EXTRA) for c in e['cards'])
     # サイトの最後の手札に名前が無いカードは、手順の中で引いた「不明なカード」。何を引くかは山札の並びしだいなので、確かな残りと分ける
     known, remaining = Counter(map(cards.canonical, result['site_final_board']['hand'])), []
     for c in map(cards.canonical, board['hand']):
         drawn = not known[c]
         known[c] -= not drawn
         if c in hand_traps:
-            usable = not (c in NEEDS_EMPTY_FIELD and board['field'] or c in NEEDS_NO_MONSTER and monsters)
-            remaining.append({'code': c, 'name': hand_traps[c], 'usable': usable, 'drawn': drawn})
+            blocked = result['gamma_blocked'] if c == GAMMA else '場にカードがあり撃てない' if c in NEEDS_EMPTY_FIELD and board['field'] else None
+            remaining.append({'code': c, 'name': hand_traps[c], 'usable': not blocked, 'blocked': blocked, 'drawn': drawn})
 
-    def rows(groups: list[list[dict]]) -> list[dict]:
-        return [{'step': g[0]['step'], 'cards': [cards.name(e['code']) for e in g]} for g in groups]
+    def rows(chosen: list[dict]) -> list[dict]:
+        return [{'step': e['step'], 'cards': [cards.name(c['code']) for c in e['cards']]} for e in chosen]
 
-    return {'summons': sum(map(is_normal, events)), 'special_summons': sum(map(is_special, events)), 'total_summons': len(summoned),
-            'special_summon_times': len(special), 'deck_extra_ss': len(from_deck), 'deck_extra_ss_cards': sum(e['from'] in (M.DECK, M.EXTRA) for g in special for e in g),
-            'fifth_summon_step': summoned[NIBIRU_SUMMONS - 1]['step'] if len(summoned) >= NIBIRU_SUMMONS else None, 'searches': len(searches),
+    return {'summons': sum(len(e['cards']) for e in normal), 'special_summons': sum(len(e['cards']) for e in special), 'total_summons': len(summoned),
+            'special_summon_times': len(special), 'deck_extra_ss': sum(from_deck(e) > 0 for e in special), 'deck_extra_ss_cards': sum(map(from_deck, special)),
+            'fifth_summon_step': summoned[NIBIRU_SUMMONS - 1] if len(summoned) >= NIBIRU_SUMMONS else None, 'searches': len(searches),
             'remaining_hand_traps': {'count': len(remaining), 'usable': sum(r['usable'] and not r['drawn'] for r in remaining), 'drawn': sum(r['drawn'] for r in remaining),
                                      'cards': remaining},
-            'special_summon_log': rows(special), 'search_log': rows(searches)}
+            'summon_log': rows(normal), 'special_summon_log': rows(special), 'search_log': rows(searches)}
 
 
 def trap_report(key: str, result: dict) -> dict:
@@ -285,8 +374,22 @@ def trap_report(key: str, result: dict) -> dict:
 def droll_report(result: dict) -> dict:
     """最初のドロールの窓と、その後（ドロールが通れば止まる）サーチ・ドロー。"""
     windows = result['windows']['droll']
-    after = grouped(result['events'][windows[0]['events_before']:], is_search) if windows else []
-    return {'first_step': windows[0]['step'] if windows else None, 'searches_after': len(after), 'cards_after': sum(map(len, after))}
+    after = [e for e in result['events'][windows[0]['events_before']:] if e['kind'] == 'hand'] if windows else []
+    return {'first_step': windows[0]['step'] if windows else None, 'searches_after': len(after), 'cards_after': sum(len(e['cards']) for e in after)}
+
+
+def same_operations(a: list[list], b: list[list]) -> bool:
+    """自分の選択が同じか。サイトの応答ごとに、中身を比べる。
+
+    エンジンは、選択肢が 1 つだけなら尋ねずに進める。相手のカードで選択肢が増減すると、同じ操作でも、片方の再生でだけ尋ねられる（例: ほかに
+    できることが無いときのターン終了）。尋ねられなかった選択は、ほかに選びようが無かったものなので、両方で尋ねられた分だけを比べる。"""
+    def by_response(rows: list[list]) -> dict[Any, Counter]:
+        out: dict[Any, Counter] = {}
+        for response, operation in rows:
+            out.setdefault(response, Counter())[json.dumps(operation)] += 1
+        return out
+    x, y = by_response(a), by_response(b)
+    return all(not x[k] - y[k] or not y[k] - x[k] for k in x.keys() & y.keys())
 
 
 def problem(result: dict, base: Optional[dict] = None) -> Optional[str]:
@@ -300,9 +403,9 @@ def problem(result: dict, base: Optional[dict] = None) -> Optional[str]:
         return f'カードスクリプトのエラーが {result["lua_errors"]} 件ある'
     if base:
         def own_side(r: dict) -> tuple:
-            moves = [(e['code'], e['from'], e['to'], e['step']) for e in r['events'] if is_normal(e) or is_special(e) or is_search(e)]
-            return [[d['index'], d['sig']] for d in r['decisions'] if d['to_play'] == 0], r['final_board'], moves
-        if own_side(base) != own_side(result):
+            board = {k: sorted(v) if k in D.GROUPS[1:] else v for k, v in r['final_board'].items()}  # 手札・墓地・除外の並びは問わない
+            return board, r['turn_ended'], r['events']
+        if own_side(base) != own_side(result) or not same_operations(base['operations'], result['operations']):
             return '相手に誘発を持たせた再生で、自分側の手順か盤面が、誘発なしの再生と変わった'
     return None
 
@@ -390,7 +493,7 @@ def to_text(report: dict) -> str:
                     hit = dict.fromkeys(d['chain'][-1]['name'] for d in t['details'] if d['step'] == s['step'] and d['chain'])
                     where.append(f'{s["step"]}×{s["windows"]}' + (f'[{"・".join(hit)}]' if hit and k in (*SINGLE, *OPTIONAL) else ''))
                 lines.append(f'  {t["name"]}: 手順 {"、".join(where)}')
-        left = '、'.join(c['name'] + ('' if c['usable'] else '（場にカードがあり撃てない）') + ('（引いたカード。山札の並びしだい）' if c['drawn'] else '')
+        left = '、'.join(c['name'] + (f'（{c["blocked"]}）' if c['blocked'] else '') + ('（引いたカード。山札の並びしだい）' if c['drawn'] else '')
                         for c in m['remaining_hand_traps']['cards'])
         lines.append(f'  手札に残る誘発: {left or "なし"}')
         if not r['site_board_match']:
@@ -403,6 +506,27 @@ def to_text(report: dict) -> str:
 
 
 # --- 入口 ---
+
+@contextlib.contextmanager
+def output(out: Optional[Path]) -> Iterator[Callable[[str], None]]:
+    """--out に書く関数。親フォルダは再生の前に開き、最後までその FD だけを使う（リンクを辿らず、途中で差し替えられても外に書かない）。"""
+    if out is None:
+        yield lambda text: None
+        return
+    M.need(out.name not in ('', '.', '..'), str(out), '出力先の名前が不正です')
+    path = Path(os.path.abspath(out))
+    with S.opened_folder(path.parent) as fd:
+        with contextlib.suppress(FileNotFoundError):
+            os.stat(path.name, dir_fd=fd, follow_symlinks=False)
+            raise M.InputError(f'{out}: 既にあります')
+
+        def write(text: str) -> None:
+            try:
+                S.Output(path, fd, fd).write(path.name, text.encode('utf-8'))
+            except FileExistsError as e:
+                raise M.InputError(f'{out}: 出力先が途中で作られました') from e
+        yield write
+
 
 def load_hand_traps(cards: D.Cards, path: Path = COMMON) -> dict[int, str]:
     """自分の手札に残った誘発として数えるカード: common.json の hand_traps と無限泡影。"""
@@ -447,24 +571,23 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument('--seed', type=M.seed_number, default=1, help='エンジンの乱数シード（既定 1）')
     args = parser.parse_args(argv)
     try:
-        out = args.out and T.output_path(args.out)  # 再生を始める前に断る
-        loaded = load_routes(args.routes)
-        root = M.runtime_root()
-        cards = D.Cards(D.find_cdb(None))
-        hand_traps = load_hand_traps(cards)
-        used = opponent_cards([])[M.DECK] + [c for k in args.traps for c in (TRAPS[k].code, *TRAPS[k].deck, *TRAPS[k].extra)]
-        for main_deck, extra in [(d['deck']['main'], d['deck']['extra']) for _, d in loaded] + [([{'code': c} for c in used], [])]:
-            M.check_cards({'deck': {'main': main_deck, 'extra': extra}}, root, cards)
-        report = compare(loaded, args.traps, args.sort, args.seed, hand_traps, cards,
-                         lambda data, fixture, batch: play(data, fixture, batch, args.seed, cards, root))
-        failed = any(r['status'] != 'measured' for r in report['routes'])
-        sys.stdout.write(to_text(report))
-        if out and not failed:
-            with T.staged(out, folder=False) as tmp:
-                tmp.write_text(json.dumps(report, ensure_ascii=False, indent=1) + '\n', encoding='utf-8')
-            print(f'詳細: {args.out}')
-        elif out:
-            print(f'[board-sim-compare] 測れない手順があるので、{args.out} は書きません', file=sys.stderr)
+        with output(args.out) as write:  # 書けない出力先は、再生を始める前に断る
+            loaded = load_routes(args.routes)
+            root = M.runtime_root()
+            cards = D.Cards(D.find_cdb(None))
+            hand_traps = load_hand_traps(cards)
+            used = opponent_cards([])[M.DECK] + [c for k in args.traps for c in (TRAPS[k].code, *TRAPS[k].deck, *TRAPS[k].extra)]
+            for main_deck, extra in [(d['deck']['main'], d['deck']['extra']) for _, d in loaded] + [([{'code': c} for c in used], [])]:
+                M.check_cards({'deck': {'main': main_deck, 'extra': extra}}, root, cards)
+            report = compare(loaded, args.traps, args.sort, args.seed, hand_traps, cards,
+                             lambda data, fixture, batch: play(data, fixture, batch, args.seed, cards, root))
+            failed = any(r['status'] != 'measured' for r in report['routes'])
+            sys.stdout.write(to_text(report))
+            if args.out and not failed:
+                write(json.dumps(report, ensure_ascii=False, indent=1) + '\n')
+                print(f'詳細: {args.out}')
+            elif args.out:
+                print(f'[board-sim-compare] 測れない手順があるので、{args.out} は書きません', file=sys.stderr)
         return int(failed)
     except M.InputError as e:
         print(f'[board-sim-compare] エラー: {e}', file=sys.stderr)

@@ -5,7 +5,9 @@ import argparse
 import contextlib
 import io
 import json
+import os
 from pathlib import Path
+import stat
 import sys
 import tempfile
 import unittest
@@ -27,20 +29,26 @@ HAND, DECK, MZONE, GRAVE, EXTRA = 2, 1, 4, 16, 64
 
 # --- 偽エンジンの部品 ---
 
-def move(code, source, to, reason=0x40, position=1, controller=0, link=0):
-    return (1, code, source << 8 | controller, controller | to << 8 | position << 24, reason, controller, link, 0 if link else 255)
+def move(code, source, to):
+    """公開の移動の記録だけで、召喚・サーチの成功イベントにならないもの。"""
+    return (1, code, source << 8, to << 8 | 1 << 24, 0x40, 0, 0, 255)
 
 
-def draw(code, controller=0, link=0):
-    return (3, code, 0, controller | HAND << 8, 0, controller, link, 0 if link else 255)
+def success(kind, *rows):
+    """エンジンの成功イベント 1 件。rows は (番号, 元の場所[, プレイヤー[, モンスターか]])。"""
+    return {'kind': kind, 'cards': [{'player': (*r[2:3], 0)[0], 'from': r[1], 'code': r[0], 'monster': (*r[3:], True)[0]} for r in rows]}
 
 
-def special(code=C, source=HAND, link=0):
-    return move(code, source, MZONE, 0x800, link=link)
+def draw(*codes, player=0):
+    return success('hand', *((c, DECK, player) for c in codes))
 
 
-NORMAL = move(A, HAND, MZONE, 0)            # 本物のエンジンは、通常召喚の移動に理由を付けない
-SEARCH = move(B, DECK, HAND, position=10)
+def special(code=C, source=HAND):
+    return success('special', (code, source))
+
+
+NORMAL = success('summon', (A, HAND))
+SEARCH = success('hand', (B, DECK))
 
 
 def own(prompt, *events):
@@ -81,7 +89,10 @@ class FakeEngine:
         return False
 
     def events(self, start):
-        return self.log[start:]
+        return [e for e in self.log if isinstance(e, tuple)][start:]
+
+    def successes(self, start):
+        return [e for e in self.log if isinstance(e, dict)][start:]
 
     def lua_errors(self):
         return self.lua
@@ -238,27 +249,31 @@ class Structure(unittest.TestCase):
         return report['metrics']
 
     def test_summons(self):
-        """通常召喚とセット、手札・墓地・デッキ・EX からの特殊召喚、場の中の移動、X素材になる移動。"""
-        events = [special(C), special(C, GRAVE), special(C, DECK, 7), special(X, EXTRA), move(C, MZONE, MZONE, 0x800), move(C, MZONE, 0x84, 0x800),
-                  move(B, HAND, MZONE, 0, position=8), move(C, DECK, GRAVE), move(C, 32, MZONE, 4)]
+        """手札・墓地・デッキ・EX・トークンの特殊召喚と、相手の召喚、モンスターでないカード、成功イベントにならない移動。"""
+        events = [special(C), special(C, GRAVE), special(C, DECK), special(X, EXTRA), special(C, 0), success('special', (C, DECK, 1)), success('summon', (C, HAND, 1)),
+                  success('special', (TRAP, DECK, 0, False)), move(C, HAND, MZONE), move(C, DECK, GRAVE)]
         m = self.metrics(script(after_summon=[opp('ash', events=[NORMAL])], after_effect=[opp('ash', events=events)]))
-        self.assertEqual((m['summons'], m['special_summons'], m['total_summons'], m['deck_extra_ss']), (1, 4, 5, 2))
+        self.assertEqual((m['summons'], m['special_summons'], m['total_summons'], m['special_summon_times'], m['deck_extra_ss']), (1, 6, 7, 6, 2))
 
-    def test_simultaneous_summons_draw_once(self):
-        """同じ効果の中で続いたものは 1 回。間に別の移動があるか、別の効果なら別の回。"""
-        for events, want in (([special(C, DECK, 7), special(B, DECK, 7)], (1, 1, 2)), ([special(C, DECK, 7), special(B, DECK, 8)], (2, 2, 2)),
-                             ([special(C, DECK, 7), SEARCH, special(B, DECK, 7)], (2, 2, 2)), ([special(C, HAND, 7), special(B, EXTRA, 7)], (1, 1, 1)),
-                             ([special(C, HAND, 7), special(B, DECK, 8)], (2, 1, 1))):
+    def test_one_event_draws_once(self):
+        """1 つのイベントなら何体でも 1 回。続けて起きても、別のイベントなら別の回。"""
+        for events, want in (([success('special', (C, DECK), (B, DECK))], (1, 1, 2)), ([special(C, DECK), special(B, DECK)], (2, 2, 2)),
+                             ([success('special', (C, HAND), (B, EXTRA))], (1, 1, 1)), ([special(C, HAND), special(B, DECK)], (2, 1, 1))):
             with self.subTest(events):
                 m = self.metrics(script(after_effect=[opp('ash', events=events)]))
                 self.assertEqual((m['special_summons'], m['special_summon_times'], m['deck_extra_ss'], m['deck_extra_ss_cards']), (2, *want))
 
     def test_droll_counts_searches_after_the_first_window(self):
         rows = script(after_summon=[opp('ash', events=[NORMAL, SEARCH]), opp('droll')],
-                      after_effect=[opp('droll', events=[draw(C, link=5), draw(C, link=5)]), opp('droll', events=[move(C, DECK, HAND)])],
-                      at_end=[opp('ash', events=[draw(C, controller=1), move(C, GRAVE, HAND), move(C, DECK, GRAVE)])])
+                      after_effect=[opp('droll', events=[draw(C, C)]), opp('droll', events=[draw(C)])],
+                      at_end=[opp('ash', events=[draw(C, player=1), success('hand', (C, GRAVE)), move(C, DECK, GRAVE)])])
         m = self.metrics(rows, ('ash', 'droll'))
         self.assertEqual((m['searches'], m['droll']), (3, {'first_step': 1, 'searches_after': 2, 'cards_after': 3}))
+
+    def test_two_searches_in_one_resolution_are_two(self):
+        """成金ゴブリン（ドロー）→ 融合募兵（1 つの効果の中で、別々に 2 枚を加える）。"""
+        m = self.metrics(script(after_summon=[opp('droll', events=[draw(C)])], after_effect=[opp('droll', events=[draw(B), draw(B)])]), ('droll',))
+        self.assertEqual((m['searches'], m['droll']), (3, {'first_step': 1, 'searches_after': 2, 'cards_after': 2}))
 
     def test_droll_without_later_searches_or_windows(self):
         self.assertEqual(self.metrics(script(after_effect=[opp('droll', events=[SEARCH])]), ('droll',))['droll'], {'first_step': 2, 'searches_after': 0, 'cards_after': 0})
@@ -266,24 +281,56 @@ class Structure(unittest.TestCase):
         self.assertIsNone(self.metrics(script())['droll'])
 
     def test_nibiru_from_the_fifth_summon(self):
-        rows = script(after_summon=[opp('ash', events=[NORMAL])], after_effect=[opp('ash', events=[special(link=n) for n in range(1, 4)]), opp('nibiru', events=[special(link=4)])],
+        rows = script(after_summon=[opp('ash', events=[NORMAL])], after_effect=[opp('ash', events=[special() for _ in range(3)]), opp('nibiru', events=[special()])],
                       at_end=[opp('nibiru', phase=4)])
         m = self.metrics(rows, ('ash', 'nibiru'))
         self.assertEqual((m['fifth_summon_step'], m['nibiru']), (2, {'first_step': 2, 'windows': 2}))
-        m = self.metrics(script(after_effect=[opp('ash', events=[special(link=n) for n in range(1, 5)])]), ('ash', 'nibiru'))
+        m = self.metrics(script(after_effect=[opp('ash', events=[special() for _ in range(4)])]), ('ash', 'nibiru'))
         self.assertEqual((m['fifth_summon_step'], m['nibiru']), (None, {'first_step': None, 'windows': 0}))
 
-    def left(self, codes, field=True, known=None):
-        end = turn_2(*(FIELD if field else ()), *((c, 'hand', i) for i, c in enumerate(codes)))
+    def test_gemini_second_summon_is_the_fifth(self):
+        """3 体の特殊召喚 → 通常召喚 → もう一度召喚。2 回目の召喚はカードが動かないが、ニビルの 5 体目になる。"""
+        rows = script(after_summon=[opp('ash', events=[special(), special(), special(), NORMAL])], after_effect=[opp('nibiru', events=[success('summon', (A, HAND))])])
+        m = self.metrics(rows, ('ash', 'nibiru'))
+        self.assertEqual((m['summons'], m['total_summons'], m['fifth_summon_step'], m['nibiru']['first_step']), (2, 5, 2, 2))
+
+    def test_cards_summoned_together_all_count_for_nibiru(self):
+        m = self.metrics(script(after_effect=[opp('nibiru', events=[success('special', *[(C, HAND)] * 5)])]), ('nibiru',))
+        self.assertEqual((m['fifth_summon_step'], m['special_summon_times']), (2, 1))
+
+    def left(self, codes, field=FIELD, known=None, deck=(), grave=()):
+        cards = [*field, *((c, 'hand', i) for i, c in enumerate(codes)), *((c, 'grave', i) for i, c in enumerate(grave))]
+        end = {**turn_2(*cards), 'deck_codes': [[*deck, 0], []]}
         final = H.side(field=[(A, 0, 1)] if field else [], hand=codes if known is None else known)
-        return self.metrics(script(end=end), d=data(final=final))['remaining_hand_traps']
+        fixture = R.build_fixture(data(), R.opponent_cards([]))
+        d = data(final=final)
+        engine = FakeEngine(fixture, script(end=end))
+        real = engine.snapshot
+        engine.snapshot = lambda: {**real(), 'deck_codes': end['deck_codes']} if len(engine.chosen) == len(engine.script) - 1 else real()  # 最後だけ、残りのデッキを差し替える
+        return R.structure(R.replay(d, engine, H.CARDS, fixture, []), HAND_TRAPS, H.CARDS)['remaining_hand_traps']
 
     def test_remaining_hand_traps(self):
         got = self.left([ASH, FUWALOS, IMPERM, B])
         self.assertEqual((got['count'], got['usable'], got['drawn']), (3, 1, 0))
         self.assertEqual([(c['code'], c['usable']) for c in got['cards']], [(ASH, True), (FUWALOS, False), (IMPERM, False)])
-        self.assertEqual((self.left([FUWALOS, IMPERM], field=False)['usable'], self.left([GAMMA])['usable'], self.left([GAMMA], field=False)['usable']), (2, 0, 1))
+        self.assertEqual(self.left([FUWALOS, IMPERM], field=())['usable'], 2)
         self.assertEqual(self.left([B, C]), {'count': 0, 'usable': 0, 'drawn': 0, 'cards': []})
+
+    def test_gamma_needs_the_driver(self):
+        self.assertRegex(self.left([GAMMA], field=())['cards'][0]['blocked'], 'ドライバー')
+        for where in ({'deck': [R.DRIVER]}, {'grave': [R.DRIVER]}, {'codes': [GAMMA, R.DRIVER]}):
+            with self.subTest(where):
+                self.assertEqual(self.left(**{'codes': [GAMMA], 'field': (), **where})['usable'], 1)
+
+    def test_gamma_and_monsters_on_the_field(self):
+        lam = (R.LAMBDA, 'mzone', 5, 1)
+        for field, want in ((FIELD, 0), ([lam], 1), ([*FIELD, lam], 1), ([(R.LAMBDA, 'mzone', 0, 8)], 0), ([(TRAP, 'szone', 0, 1)], 1),
+                            ([lam, *((C, 'mzone', i, 1) for i in range(3))], 1), ([lam, *((C, 'mzone', i, 1) for i in range(4))], 0)):
+            with self.subTest(field):
+                self.assertEqual(self.left([GAMMA], field=field, deck=[R.DRIVER])['usable'], want)
+        self.assertEqual(self.left([GAMMA], field=[lam])['usable'], 0)
+        rows = {'cards': [{'controller': 0, 'location': MZONE, 'sequence': 5, 'code': R.LAMBDA, 'position': 1, 'disabled': True}], 'deck_codes': [[R.DRIVER], []]}
+        self.assertIsNotNone(R.gamma_blocked(rows, H.CARDS))
 
     def test_cards_drawn_on_the_way_are_not_a_sure_rest(self):
         got = self.left([ASH, ASH], known=[ASH, 0])
@@ -305,6 +352,81 @@ class Failures(unittest.TestCase):
             got = R.measure(data(), ['ash'], HAND_TRAPS, H.CARDS, run)
             self.assertEqual(got['status'], 'failed')
             self.assertRegex(got['reason'], '灰流うらら を持たせた再生: .*変わった')
+
+    def replays(self, changed, d=None):
+        """誘発なしの再生だけ、ふつうの台本にする。"""
+        def run(fixture, batch):
+            return R.replay(d or data(), FakeEngine(fixture, changed if batch else script()), H.CARDS, fixture, batch)
+        return R.measure(d or data(), ['harmonia'], HAND_TRAPS, H.CARDS, run)
+
+    def test_shifted_option_numbers_are_the_same_play(self):
+        """相手の EX にモンスターがいると、自分の選択肢が増えて「ターン終了」の番号がずれる。"""
+        rows = script()
+        rows[2] = own(H.ask('select_idlecmd', H.opt('Activate', 'm1', A, 10011), H.opt('Repo', 'm1', A), H.END_PHASE, cards=FIELD))
+        self.assertEqual(self.replays(rows)['status'], 'measured')
+
+    def test_forced_moves_may_be_asked_in_one_replay_only(self):
+        """選べる行動が「ターン終了」だけなら、エンジンは尋ねずに終える。"""
+        rows = script()
+        del rows[2]
+        self.assertEqual(self.replays(rows)['status'], 'measured')
+
+    def test_a_different_place_is_a_different_play(self):
+        def op(**kw):
+            return [3, ['select_idlecmd', [], [A, 0, 'mzone', 0, None], *kw.values()]]
+        self.assertTrue(R.same_operations([op(x=1), op(x=2)], [op(x=2), op(x=1)]))
+        self.assertTrue(R.same_operations([op(x=1)], [op(x=1), [4, 'x']]))
+        self.assertFalse(R.same_operations([op(x=1)], [op(x=2)]))
+
+    def test_what_an_operation_records(self):
+        fixture = R.build_fixture(data(), R.opponent_cards([]))
+        tracker = R.Tracker(data(), FakeEngine(fixture, script()), H.CARDS)
+        rows = []
+        for index, spec, cards in ((0, 'h1', [(A, 'hand', 0), (A, 'hand', 1)]), (5, 'h2', [(A, 'hand', 0), (A, 'hand', 1)]), (0, 'm1', FIELD), (0, 'm2', [(A, 'mzone', 1, 1)])):
+            s = H.ask('select_card', H.opt('None', spec, A), cards=cards)
+            tracker.record_operation(s, {**s['actions'][0], 'index': index}, {'index': 0})
+            rows.append(tracker.operations[-1])
+        self.assertEqual(rows[0], rows[1])
+        self.assertEqual(len({json.dumps(r) for r in rows}), 3)
+        tracker.record_operation(H.ask('select_chain', H.CANCEL), H.CANCEL, None)
+        self.assertEqual(len(tracker.operations), 4)
+
+
+class EngineLog(unittest.TestCase):
+    """エンジンの標準出力から成功イベントを読む部分（エンジンは使わない）。"""
+
+    def test_lines(self):
+        events, others = R.parse_successes(f'{R.MARK} ready\nほかの表示\n{R.MARK} special 0:64:{X}:1 1:0:{C}:0\n{R.MARK} hand 0:1:{B}:1\n')
+        self.assertEqual([e['kind'] for e in events], ['ready', 'special', 'hand'])
+        self.assertEqual(events[1], success('special', (X, EXTRA, 0, True), (C, 0, 1, False)))
+        self.assertEqual(others, ['ほかの表示'])
+
+    def test_scripts_are_linked_and_the_recorder_is_added(self):
+        with tempfile.TemporaryDirectory() as work:
+            source = Path(work) / 'source'
+            source.mkdir()
+            (source / 'utility.lua').write_text('-- 元の中身\n')
+            (source / 'c1.lua').write_text('-- カード\n')
+            R.make_scripts(source, Path(work) / 'script')
+            made = Path(work) / 'script'
+            self.assertEqual((made / 'c1.lua').resolve(), (source / 'c1.lua').resolve())
+            self.assertEqual((made / 'utility.lua').read_text(), '-- 元の中身\n' + R.RECORDER)
+            self.assertFalse((made / 'utility.lua').is_symlink())
+            self.assertEqual((source / 'utility.lua').read_text(), '-- 元の中身\n')
+        for event in ('EVENT_SUMMON_SUCCESS', 'EVENT_SPSUMMON_SUCCESS', 'EVENT_TO_HAND'):
+            self.assertIn(event, R.RECORDER)
+
+    def test_partial_lines_wait_for_the_rest(self):
+        with tempfile.TemporaryDirectory() as work:
+            path = Path(work) / 'log'
+            session = R.Session.__new__(R.Session)
+            session.heard, session.rest = [], b''
+            line = f'{R.MARK} hand 0:1:{B}:1\n'.encode()
+            with open(path, 'ab', buffering=0) as out, open(path, 'rb') as session.log:
+                out.write(line + line[:12])
+                self.assertEqual(len(session.successes(0)), 1)
+                out.write(line[12:])
+                self.assertEqual((len(session.successes(1)), len(session.successes(0))), (1, 2))
 
 
 def measured(label, nibiru=0, after=0, single=0, times=0, deck=0, usable=0):
@@ -388,6 +510,50 @@ class Command(unittest.TestCase):
         self.assertEqual(self.run_main(self.routes[0], '--out', link)[0], 2)
         self.assertEqual(self.run_main(self.routes[0], '--out', self.dir / 'none/out.json')[0], 2)
         self.assertEqual(self.plays, [])
+
+    def test_symlinks_on_the_way_to_the_output_are_refused(self):
+        real = self.dir / 'real'
+        (real / 'sub').mkdir(parents=True)
+        (self.dir / 'link').symlink_to(real)
+        for path in ('link/out.json', 'link/sub/out.json'):
+            with self.subTest(path):
+                code, _, err = self.run_main(self.routes[0], '--out', self.dir / path)
+                self.assertEqual((code, self.plays), (2, []))
+                self.assertIn('シンボリックリンク', err)
+        self.assertEqual(sorted(p.name for p in real.rglob('*')), ['sub'])
+
+    def test_output_stays_in_the_folder_opened_first(self):
+        """再生の途中で親フォルダがリンクに差し替えられても、リンク先には書かない。"""
+        folder, moved, other = (self.dir / x for x in ('folder', 'moved', 'other'))
+        folder.mkdir()
+        other.mkdir()
+        real = R.compare
+
+        def compare(*args):
+            folder.rename(moved)
+            folder.symlink_to(other)
+            return real(*args)
+        with mock.patch.object(R, 'compare', compare):
+            self.assertEqual(self.run_main(self.routes[0], '--out', folder / 'out.json')[0], 0)
+        self.assertEqual(([p.name for p in moved.iterdir()], list(other.iterdir())), (['out.json'], []))
+
+    def test_temporary_file_is_exclusive_and_does_not_follow_links(self):
+        victim = self.dir / 'victim'
+        victim.write_text('大事')
+        (self.dir / '.board-sim-fixed.tmp').symlink_to(victim)
+        with mock.patch.object(R.S.secrets, 'token_hex', lambda n: 'fixed'):
+            self.assertEqual(self.run_main(self.routes[0], '--out', self.out)[0], 2)
+        self.assertEqual((victim.read_text(), self.out.exists()), ('大事', False))
+
+    def test_file_and_folder_are_synced(self):
+        synced, real = [], os.fsync
+
+        def fsync(fd):
+            synced.append(stat.S_ISDIR(os.fstat(fd).st_mode))
+            real(fd)
+        with mock.patch.object(R.os, 'fsync', fsync):
+            self.assertEqual(self.run_main(self.routes[0], '--out', self.out)[0], 0)
+        self.assertEqual(synced, [False, True])
 
     def test_output_made_while_running_is_kept(self):
         real = R.compare
