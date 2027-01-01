@@ -5,8 +5,10 @@ scripts/verify の読み込みと再生の照合（replay.replay）にかける�
 import contextlib
 import io
 import json
+import os
 from pathlib import Path
 import random
+import re
 import sys
 import tempfile
 import unittest
@@ -28,7 +30,7 @@ LEDGER = [(A, 0, 33, 'エー', 1), (A + 1, A, 33, 'エー（別絵）', 1), (B, 
           (GHOST, 0, 33, 'うさぎ', 1), (OGRE, 0, 33, 'わらし', 1), (QUICK, 0, 0x10002, '速攻', 1), (PLAIN, 0, 33, 'ただの', 1), (WALL, 0, 33, 'かべ', 1)]
 CARDS = T.Cards(ledger=LEDGER)
 RULES = T.Rules(lambda c: c in (GHOST, OGRE), lambda c: c in (TRAP, QUICK))
-MAIN = [A] * 3 + [B] * 3 + [C] * 3 + [TRAP] * 3 + [GHOST] * 3 + [OGRE] * 3 + [QUICK] * 3 + [PLAIN] * 3 + [WALL] * 16
+MAIN = [A] * 3 + [B] * 3 + [C] * 3 + [TRAP] * 3 + [GHOST] * 3 + [OGRE] * 3 + [QUICK] * 3 + [PLAIN] * 3 + [WALL] * 3 + [10002000 + 100 * i for i in range(13)]
 DECK = (MAIN, [X])
 card, side, idle, opt, ask, END, END_PHASE, CANCEL = H.card, H.side, H.idle, H.opt, H.ask, H.END, H.END_PHASE, H.CANCEL
 
@@ -37,6 +39,10 @@ def summon_route(*extra, **kw):
     """A を召喚してターンを終える。残りデッキはサイトの 4 枚のデッキの 3 枚。"""
     on = side(field=[(A, 0, 1)])
     return H.route([idle('summon', card(A, 'hand')), H.place(0)], [*extra, END], final=on, boards=[on, on], goal=[(A, 0)], **kw)
+
+
+def ydk(main=MAIN, extra=(X,)):
+    return '\n'.join(['#main', *map(str, main), '#extra', *map(str, extra), '!side', ''])
 
 
 def hand_rows(codes):
@@ -110,16 +116,59 @@ class Decks(unittest.TestCase):
             folder.mkdir()
             text = '#created by x\n#main\n' + '\n'.join(map(str, MAIN)) + f'\n#extra\n{X}\n!side\n{B}\n'
             (folder / 'My.ydk').write_text(text)
-            self.assertEqual(T.load_deck('My', folder), ('My', DECK))
+            self.assertEqual(T.load_deck('My', folder, CARDS), ('My', DECK))
             other = Path(d, 'My.ydk')
-            other.write_text(text.replace(str(TRAP), str(A), 1))
+            other.write_text(text.replace(str(TRAP), '10009000', 1))
             with self.assertRaisesRegex(M.InputError, '中身が違います'):
-                T.load_deck(str(other), folder)
+                T.load_deck(str(other), folder, CARDS)
             with self.assertRaisesRegex(M.InputError, 'ありません'):
-                T.load_deck('None', folder)
+                T.load_deck('None', folder, CARDS)
             (folder / 'Bad.ydk').write_text('#main\nabc\n')
             with self.assertRaises(M.InputError):
-                T.load_deck('Bad', folder)
+                T.load_deck('Bad', folder, CARDS)
+
+    def test_illegal_decks_are_refused(self):
+        with tempfile.TemporaryDirectory() as d:
+            for text, main, extra in (('3 枚を超えています: かべ（16 枚）', [WALL] * 16 + MAIN[:24], [X]), ('エー（4 枚）', [A + 1, *MAIN], [X]),
+                                      ('メインデッキに入れられない.*エックス', [*MAIN, X], []), ('EXデッキに入れられない.*ビー', MAIN[:3] + MAIN[6:] + [10009000] * 3, [B]),
+                                      ('カード番号ではない', [*MAIN, '²'], [X]), ('カード番号ではない', [*MAIN, '１２'], [X]), ('カード番号ではない', [*MAIN, '9' * 5000], [X]),
+                                      ('カード番号ではない', [*MAIN, 0], [X]), ('カード番号ではない', [*MAIN, '1_0'], [X])):
+                Path(d, 'Bad.ydk').write_text(ydk(main, extra))
+                with self.subTest(text), self.assertRaisesRegex(M.InputError, text):
+                    T.load_deck('Bad', Path(d), CARDS)
+            Path(d, 'Ok.ydk').write_text(ydk([*MAIN, 10009999], [X]))  # 種類の分からないカードは、枚数だけを見る
+            self.assertEqual(len(T.load_deck('Ok', Path(d), CARDS)[1][0]), 41)
+
+    def test_copies_picked_together_are_all_reserved(self):
+        two = [card(C, 'deck', 2), card(C, 'deck', 3)]
+        stock = lambda data, n=3: data['deck'].update(main=[{'code': c} for c in (A, A, A, B, C, C, C, TRAP)][:5 + n]) or data  # noqa: E731
+        need = T.required_cards(stock(summon_route(H.select(two))), CARDS)
+        self.assertEqual(need[C], 2)
+        with self.assertRaisesRegex(M.InputError, '残っていません'):
+            T.fill_hand([A], MAIN, need, ['シー', 'シー'], RULES, CARDS, random.Random(1))
+        # 1 枚ずつ選ぶ形式では、もう選んだカードも同時に要る
+        unselect = H.select(two[1:], [*two[1:], card(B, 'deck')], prompt='select_unselect', selected=two[:1])
+        self.assertEqual(T.required_cards(stock(summon_route(unselect)), CARDS)[C], 2)
+        # 手札の A を出してから、山札の A を 2 枚選ぶ
+        both = H.select([card(A, 'deck', 0), card(A, 'deck', 1)])
+        self.assertEqual(T.required_cards(stock(summon_route(both)), CARDS)[A], 3)
+        # 先に選んだ手札の A は山札に戻ったかもしれない。サイトのデッキの枚数も超えない
+        back = H.route([idle('activate', card(B, 'hand', description=B << 4)), H.select([card(A, 'hand')]), H.select([card(A, 'deck', 0)])], [END], hand=(A, B))
+        self.assertEqual(T.required_cards(stock(back), CARDS)[A], 1)
+        data = summon_route(H.select([card(A, 'deck')]))
+        self.assertEqual(T.required_cards(data, CARDS)[A], 1)  # サイトのデッキに 1 枚だけ
+
+    def test_hand_must_come_from_the_main_deck(self):
+        self.assertEqual(T.deal([A, A, A + 1], [A, A + 1, A + 1], CARDS), [A, A + 1, A + 1])  # イラスト違いが混ざったデッキ
+        data = H.route([END], hand=(X,))
+        data['deck']['main'].append({'code': X})
+        with self.assertRaisesRegex(M.InputError, '初手: エックス'):
+            T.make_plan(data, 'Mine', DECK, 'Other', DECK, [], 1, RULES, CARDS)
+
+    def test_fill_takes_only_ascii_numbers(self):
+        for text in ('²', '１', '9' * 5000):
+            with self.subTest(text[:3]), self.assertRaisesRegex(M.InputError, 'ありません'):
+                T.fill_hand([A], MAIN, T.Counter({A: 1}), [text], RULES, CARDS, random.Random(1))
 
 
 class Planning(unittest.TestCase):
@@ -199,6 +248,38 @@ class Play(unittest.TestCase):
         filler, on = [TRAP, GHOST, OGRE, PLAIN], [(A, 'mzone', 0), *field]
         return self.play(summon_route(), filler, *self.start(filler), state('select_idlecmd', *options, field=on, hand=filler),
                          state('x', turn=2, to_play=1, field=final or on, hand=filler), auto_set=auto_set)[0]
+
+    def set_trap(self, *after):
+        filler, on = [TRAP, GHOST, OGRE, PLAIN], (A, 'mzone', 0)
+        return self.play(summon_route(), filler, *self.start(filler), state('select_idlecmd', opt('Set', 'h1', TRAP), END_PHASE, field=[on], hand=filler),
+                         state('select_place', *(opt(place=p) for p in range(8, 13)), field=[on], hand=filler),
+                         *(state('select_idlecmd', END_PHASE, field=[on, *f], hand=filler[1:]) for f in after[:-1]),
+                         state('x', turn=2, to_play=1, field=[on, *after[-1]], hand=filler[1:]))[0]
+
+    def test_only_the_observed_zone_of_an_auto_set_may_differ(self):
+        right, other = (TRAP, 'szone', 1, 10), (TRAP, 'szone', 3, 10)
+        result = self.set_trap([right], [right])
+        self.assertEqual((result['rejections'], result['auto_sets']), ([], [{'code': TRAP, 'zone': 8}]))
+        self.assertEqual(self.set_trap([right])['rejections'], [])  # 伏せた直後に自動でターンが終わる
+        for text, after in (('最初から別の列', ([other], [other])), ('すぐ終わる', ([other],)), ('後で動く', ([right], [other])), ('増える', ([right], [right, other])),
+                            ('表になる', ([right], [(TRAP, 'szone', 1, 5)])), ('同時に 2 枚', ([right, other], [right, other]))):
+            with self.subTest(text):
+                result = self.set_trap(*after)
+                self.assertTrue(any('最終盤面がサイトと違う' in x for x in result['rejections']), result['rejections'])
+                self.assertIsNone(result['record'])
+
+    def test_line_of_a_played_route_passes_the_check_of_export(self):
+        plan = T.make_plan(summon_route(), 'Mine', DECK, 'Other', DECK, ['トラップ', 'うさぎ', 'わらし', 'ただの'], 7, RULES, CARDS)
+        on, rest, trap = (A, 'mzone', 0), plan.filler[1:], (TRAP, 'szone', 1, 10)
+        result = T.play(plan, H.FakeSession(
+            *self.start(plan.filler), state('select_chain', CANCEL, to_play=1, field=[on], hand=plan.filler),
+            state('select_idlecmd', opt('Set', 'h1', TRAP), END_PHASE, field=[on], hand=plan.filler),
+            state('select_place', opt(place=8), opt(place=9), field=[on], hand=plan.filler), state('select_idlecmd', END_PHASE, field=[on, trap], hand=rest),
+            state('x', turn=2, to_play=1, field=[on, trap], hand=rest)), CARDS, RULES)
+        line = T.make_line('c', plan, result, {'route_sha256': 'ab' * 32})
+        T.check_line(json.loads(json.dumps(line)), 'x')
+        self.assertEqual([d['to_play'] for d in line['decisions']], [0, 0, 1, 0, 0, 0])
+        self.assertEqual(line['decisions'][0]['pick']['spec'], 'h1')
 
     def test_without_auto_set_a_leftover_is_refused(self):
         result = self.end_with_trap(auto_set=False)
@@ -323,16 +404,19 @@ class TrainFake:
 
 
 class Export(unittest.TestCase):
-    def prompts(self, final=((A, 'mzone', 0), (TRAP, 'szone', 1, 10))):
-        return (state('select_idlecmd', opt('Summon', 'h1', A), END_PHASE, hand=[A, TRAP]), state('select_chain', CANCEL, to_play=1, hand=[TRAP]),
+    def prompts(self, final=((A, 'mzone', 0), (TRAP, 'szone', 1, 10)), first=opt('Summon', 'h1', A), reply=CANCEL):
+        return (state('select_idlecmd', first, END_PHASE, hand=[A, TRAP]), state('select_chain', reply, to_play=1, hand=[TRAP]),
                 state('select_idlecmd', opt('Set', 'h1', TRAP), END_PHASE, field=[(A, 'mzone', 0)], hand=[TRAP]),
                 state('select_idlecmd', END_PHASE, field=final), state('x', turn=2, to_play=1, field=final))
 
     def line(self):
         p = self.prompts()
         mine = [[i, M.sig(p[n]['actions'][i])] for n, i in ((0, 0), (2, 0), (3, 0))]
-        return {'schema': T.LINE_SCHEMA, 'case_id': 'case-1', 'fixture': [], 'make': {**M.make_config(5), 'deck1': 'Mine', 'deck2': 'Other'}, 'seed': 5,
-                'hand': [A, TRAP], 'hist': [0, 0, 0, 0], 'mine': mine, 'board': sorted([A, TRAP]), 'field': M.read_board(p[-1]),
+        hand = [A, TRAP, GHOST, OGRE, PLAIN]
+        fixture = [r for player in (0, 1) for r in T.build_fixture(hand, DECK, DECK, {}, CARDS, random.Random(1)) if r[1] == player]
+        return {'schema': T.LINE_SCHEMA, 'case_id': 'case-1', 'fixture': fixture, 'make': {**M.make_config(5), 'deck1': 'Mine', 'deck2': 'Other'}, 'seed': 5,
+                'hand': hand, 'hist': [0, 0, 0, 0], 'mine': mine, 'decisions': [T.decision(s, 0) for s in p[:4]], 'opponent': 'Other',
+                'filler': hand[1:], 'auto_sets': [], 'left_in_hand': {}, 'assumptions': [], 'summons': 1, 'sets': 1, 'note': '', 'board': sorted([A, TRAP]), 'field': M.read_board(p[-1]),
                 'opponent_steps': [], 'board_sim': {'route_sha256': 'ab' * 32}}
 
     def test_written_demo_passes_the_replay_of_verify(self):
@@ -361,10 +445,89 @@ class Export(unittest.TestCase):
         mine = self.line()['mine']
         for text, line, session in (
                 ('選択肢の中身', {'mine': [mine[0], [0, ['Set', B, *mine[1][1][2:]]], mine[2]]}, TrainFake(*self.prompts())),
-                ('選択肢 9', {'hist': [9, 0, 0, 0]}, TrainFake(*self.prompts())), ('1 ターン目が同じところ', {'hist': [0, 0, 0]}, TrainFake(*self.prompts())),
+                ('選択肢 9', {'hist': [9, 0, 0, 0]}, TrainFake(*self.prompts())), ('1 ターン目が同じところ', {'hist': [0, 0, 0], 'decisions': self.line()['decisions'][:3]}, TrainFake(*self.prompts())),
                 ('最終盤面', {}, TrainFake(*self.prompts(other))), ('スクリプト', {}, TrainFake(*self.prompts(), lua=2))):
             with self.subTest(text), self.assertRaisesRegex(T.Rejected, text):
                 T.record_line({**self.line(), **line}, session, Z.Arr)
+
+    def test_every_choice_of_both_seats_must_match(self):
+        line, prompts = self.line(), list(self.prompts())
+        seat = lambda n, **kw: [{**s, **kw} if i == n else s for i, s in enumerate(prompts)]  # noqa: E731
+        for text, session in (
+                ("相手の選択.*act: 'Cancel' → 'Activate'", self.prompts(reply=opt('Activate', 'h1', GHOST, 10010))), ("自分の選択.*spec: 'h1' → 'h2'", self.prompts(first=opt('Summon', 'h2', A))),
+                ('相手の選択.*effect: -1 → 10011', self.prompts(reply=opt('Cancel', effect=10011))), ('to_play: 1 → 0', seat(1, to_play=0)), ('message: .* → .select_card', seat(1, message='select_card')),
+                ('chain_size: 0 → 1', seat(1, chain_size=1)), ('options: 1 → 2', seat(1, actions=[dict(CANCEL, index=0), dict(CANCEL, index=1)]))):
+            with self.subTest(text), self.assertRaisesRegex(T.Rejected, text):
+                T.record_line(line, TrainFake(*session), Z.Arr)
+
+    def test_a_choice_after_turn_one_is_refused(self):
+        line, last = self.line(), self.prompts()[-1]
+        extra = state('select_idlecmd', END_PHASE, to_play=1, turn=2, field=[(A, 'mzone', 0), (TRAP, 'szone', 1, 10)])
+        longer = {**line, 'hist': [*line['hist'], 0], 'decisions': [*line['decisions'], T.decision(extra, 0)]}
+        with self.assertRaisesRegex(T.Rejected, '4 手目.*2 ターン目'):
+            T.record_line(longer, TrainFake(*self.prompts()[:-1], extra, last), Z.Arr)
+        with self.assertRaisesRegex(M.InputError, 'turn_count'):
+            T.check_line(longer, 'x')
+
+    def test_extra_deck_count_must_match(self):
+        *head, last = self.prompts()
+        last = {**last, 'cards': [c for c in last['cards'] if c['location'] != M.EXTRA]}
+        with self.assertRaisesRegex(T.Rejected, '最終盤面'):
+            T.record_line(self.line(), TrainFake(*head, last), Z.Arr)
+
+    def test_line_is_checked_before_the_engine(self):
+        good = self.line()
+        T.check_line(json.loads(json.dumps(good)), 'x')
+        for key in good:
+            with self.subTest(missing=key), self.assertRaises(M.InputError):
+                T.check_line({k: v for k, v in good.items() if k != key}, 'x')
+            for value in (None, 1.5, 'x', [None], {'x': 1}):
+                if key not in ('note', 'assumptions', 'auto_sets', 'left_in_hand') and not (key == 'case_id' and value == 'x'):
+                    with self.subTest(key=key, value=value), self.assertRaises(M.InputError):
+                        T.check_line({**good, key: value}, 'x')
+        for case in ('/tmp/evil', '../x', '..', '.x', 'a/b', '', 'a\n', 'あ', '-x', 'x' * 101):
+            with self.subTest(case=case), self.assertRaisesRegex(M.InputError, 'case_id'):
+                T.check_line({**good, 'case_id': case}, 'x')
+        d = good['decisions']
+        for bad in ({'extra': 1}, {'hist': [0, 0, 0]}, {'hist': [0, 0, 1, 0]}, {'mine': good['mine'][:2]}, {'board': [A]}, {'hand': good['hand'][::-1]}, {'seed': 6},
+                    {'make': {**good['make'], 'num_envs': 2}}, {'make': {**good['make'], 'deck2': 'SkyStriker'}, 'opponent': 'SkyStriker'}, {'opponent_steps': [1]},
+                    {'decisions': [{**d[0], 'pick': {**d[0]['pick'], 'spec': None}}, *d[1:]]}, {'decisions': [{**d[0], 'options': 0}, *d[1:]]}, {'fixture': good['fixture'][1:]},
+                    {'fixture': [[A, 0, 1, 2, 0, 8], *good['fixture'][1:]]}, {'board_sim': {'route_sha256': '../x'}}):
+            with self.subTest(bad=list(bad)), self.assertRaises(M.InputError):
+                T.check_line({**good, **bad}, 'x')
+
+    def test_existing_output_is_never_replaced(self):
+        for folder in (True, False):
+            for make in (Path.mkdir, Path.touch, lambda p: p.symlink_to('nowhere')):
+                with self.subTest(folder=folder), tempfile.TemporaryDirectory() as d:
+                    out = Path(d, 'out')
+                    with self.assertRaisesRegex(M.InputError, '途中で作られ'), T.staged(out, folder) as tmp:
+                        (tmp / 'x' if folder else tmp).write_text('x')
+                        make(out)  # 存在を確かめた後に、ほかのプロセスが作った
+                    self.assertEqual([p.name for p in Path(d).iterdir()], ['out'])
+                    self.assertFalse(out.is_dir() and list(out.iterdir()) or out.is_file() and out.read_text())
+                    with self.assertRaisesRegex(M.InputError, '既にある'):
+                        T.output_path(out)
+
+    def test_half_written_line_is_not_left(self):
+        with tempfile.TemporaryDirectory() as d:
+            with self.assertRaises(OSError), T.staged(Path(d, 'line.json'), folder=False) as tmp:
+                tmp.write_text('{"schema"')
+                raise OSError('disk full')
+            self.assertEqual(os.listdir(d), [])
+            with T.staged(Path(d, 'line.json'), folder=False) as tmp:
+                tmp.write_text('{}')
+                self.assertFalse(Path(d, 'line.json').exists())
+            self.assertEqual(os.listdir(d), ['line.json'])
+
+    def test_training_engine_gets_an_immutable_uri(self):
+        calls = []
+        module = mock.Mock(init_module=lambda *a: calls.append(a))
+        with mock.patch.dict(os.environ, {'ARTMAGE_PRIVATE_RUNTIME': '/r'}), mock.patch.object(sys, 'path', list(sys.path)), \
+                mock.patch.object(T.importlib, 'import_module', lambda name: module):
+            T.open_cdb_immutable()
+            module.init_module('/r/a b/cards.cdb', 'codes', {})
+        self.assertEqual(calls, [('file:///r/a%20b/cards.cdb?immutable=1', 'codes', {})])
 
     def test_nothing_is_left_after_a_failure(self):
         with tempfile.TemporaryDirectory() as d:
@@ -390,26 +553,29 @@ class Export(unittest.TestCase):
         for code, status in ((1, {'i3': 'fail'}), (0, {'i4': 'not_run'}), (3, {})):
             with self.subTest(code), self.assertRaisesRegex(T.Rejected, 'verify に不合格'):
                 self.verify(code, **status)
+        with self.assertRaisesRegex(M.InputError, '設定の誤り'):
+            self.verify(2)
 
     def test_lines_must_match_the_decks(self):
         with tempfile.TemporaryDirectory() as d:
             for name in ('Mine', 'Other'):
-                Path(d, f'{name}.ydk').write_text('#main\n' + f'{WALL}\n' * 40 + '#extra\n!side\n')
-            line = {**self.line(), 'fixture': [[WALL, p, p, 1, i, 8] for p in (0, 1) for i in range(40)]}
+                Path(d, f'{name}.ydk').write_text(ydk())
+            line, swapped = self.line(), self.line()
+            next(r for r in swapped['fixture'] if r[3] == M.EXTRA)[0] = B
             paths = [Path(d, f'{i}.json') for i in range(2)]
             paths[0].write_text(json.dumps(line))
-            self.assertEqual(len(T.load_lines(paths[:1], Path(d))), 1)
-            for text, other in (('重複', line), ('play のときと違います', {**line, 'case_id': 'b', 'fixture': line['fixture'][1:]}), ('play の出力では', {'schema': 'x'})):
+            self.assertEqual(len(T.load_lines(paths[:1], Path(d), CARDS)), 1)
+            for text, other in (('重複', line), ('play のときと違います', {**swapped, 'case_id': 'b'}), ('play の出力', {'schema': 'x'})):
                 paths[1].write_text(json.dumps(other))
                 with self.subTest(text), self.assertRaisesRegex(M.InputError, text):
-                    T.load_lines(paths, Path(d))
+                    T.load_lines(paths, Path(d), CARDS)
 
 
 class Main(unittest.TestCase):
     def run_main(self, *argv, data=None):
         with tempfile.TemporaryDirectory() as d:
-            for name in ('Mine', 'Artmage'):
-                Path(d, f'{name}.ydk').write_text('#main\n' + '\n'.join(map(str, MAIN)) + f'\n#extra\n{X}\n!side\n')
+            for name in ('Mine', 'SkyStriker', *T.OPPONENTS):
+                Path(d, f'{name}.ydk').write_text(ydk())
             route = Path(d, 'route.json')
             route.write_text(json.dumps(data or summon_route()))
             out, err = io.StringIO(), io.StringIO()
@@ -429,11 +595,54 @@ class Main(unittest.TestCase):
         short['goal']['hand'] = [{'code': GHOST}] * 4
         for argv, data, text in ((('check', '{route}', '--deck', 'Nope'), None, 'Nope'), (('check', '{d}/none.json', '--deck', 'Mine'), None, 'none'),
                                  (('check', '{route}', '--deck', 'Mine'), short, '足りません'), (('play', '{route}', '--deck', 'Mine', '--out', '{route}'), None, '既にある'),
-                                 (('check', '{route}', '--deck', 'Mine', '--case-id', '../x'), None, 'case-id')):
+                                 (('check', '{route}', '--deck', 'Mine', '--case-id', '../x'), None, 'case-id'),
+                                 (('check', '{route}', '--deck', 'Mine', '--fill', '²'), None, '²'), (('check', '{route}', '--deck', 'Mine', '--opponent', 'SkyStriker'), None, 'SkyStriker'),
+                                 (('check', '{route}', '--deck', 'Mine', '--opponent', '{d}/SkyStriker.ydk'), None, 'SkyStriker')):
             with self.subTest(text):
                 code, out, err = self.run_main(*argv, data=data)
                 self.assertIn(text, err)
-                self.assertEqual((code, out), (3 if 'none' in text else 2, ''))
+                self.assertEqual((code, out), (2, ''))
+
+    def test_default_opponents_are_the_arena_without_skystriker(self):
+        arena = re.findall(r'^        "id": "(\w+)"', (REPO / 'duel_arena/catalog.py').read_text(encoding='utf-8'), re.M)
+        self.assertEqual(set(T.OPPONENTS), {*arena, 'SacredBeasts'} - {'SkyStriker'})
+        self.assertIn('SkyStriker', arena)
+        rows = [json.loads(self.run_main('check', '{route}', '--deck', 'Mine', '--json', '--seed', str(s))[1]) for s in range(1, 8)]
+        self.assertEqual([r['opponent'] for r in rows], [*T.OPPONENTS, T.OPPONENTS[0]])
+        self.assertEqual(rows[0]['default_opponents'], list(T.OPPONENTS))
+
+    def export(self, line, **kw):
+        """エンジンは起動しない（起動しようとすれば失敗する）。"""
+        with tempfile.TemporaryDirectory() as d:
+            for name in ('Mine', 'Other'):
+                Path(d, f'{name}.ydk').write_text(ydk())
+            Path(d, 'line.json').write_text(line if isinstance(line, str) else json.dumps(line))
+            err, gate = io.StringIO(), mock.Mock(MOUNTED_DECKS=Path(d))
+            real = T.verify_module
+            with (mock.patch.object(T, 'verify_dir', lambda: VERIFY), mock.patch.object(T, 'Cards', lambda _: CARDS), mock.patch.object(T, 'export', kw.get('run', self.fail)),
+                  mock.patch.object(T, 'verify_module', lambda n, root: gate if n == 'gate' else real(n, root)), contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err),
+                  mock.patch.object(T, 'load_rules', kw.get('rules', lambda *_: RULES))):
+                code = T.main(['export', str(Path(d, 'line.json')), '--out', str(Path(d, 'demos'))])
+            self.assertEqual(sorted(os.listdir(d)), ['Mine.ydk', 'Other.ydk', 'line.json'])
+        return code, err.getvalue()
+
+    def test_export_refuses_bad_input_with_two(self):
+        good = Export().line()
+        for text, line in (('case_id', {**good, 'case_id': '/tmp/evil'}), ('make', {k: v for k, v in good.items() if k != 'make'}), ('JSON', '{'), ('JSON', '1' * 5000), ('play の出力', '[]')):
+            with self.subTest(text):
+                code, err = self.export(line)
+                self.assertEqual(code, 2)
+                self.assertIn(text, err)
+
+    def test_export_without_a_policy_is_two(self):
+        def no_policy(*_):
+            raise M.InputError('設定がない')
+
+        def late(*_):  # verify が終了コード 2 を返した
+            return T.verified(Path('/nonexistent'), 'Mine', mock.Mock(main=lambda *_a, **_k: 2))
+        self.assertEqual(self.export(Export().line(), rules=no_policy)[0], 2)
+        self.assertEqual(self.export(Export().line(), run=late)[0], 2)
+        self.assertEqual(self.export(Export().line(), run=lambda *_: {'counts': {}})[0], 0)
 
     def test_rejection_is_one(self):
         data = H.route([idle('set_monster', card(GHOST, 'hand'))], [END], hand=(GHOST,))
