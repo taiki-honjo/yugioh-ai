@@ -489,6 +489,8 @@ class Command(unittest.TestCase):
         report = json.loads(self.out.read_text(encoding='utf-8'))
         self.assertEqual((report['schema'], report['traps'], report['batches']), (R.SCHEMA, [*R.DEFAULT, 'impulse'], [list(R.DEFAULT)[:5], [*list(R.DEFAULT)[5:], 'impulse']]))
         self.assertEqual([(r['label'], r['rank']) for r in report['routes']], [('a', 1), ('b', 1)])
+        for route, path in zip(report['routes'], self.routes):  # どの構築で測ったか
+            self.assertEqual(route['deck'], {k: [c['code'] for c in v] for k, v in json.loads(Path(path).read_text(encoding='utf-8'))['deck'].items()})
         self.assertEqual(self.files(), ['a.json', 'b.json', 'out.json'])
 
     def test_default_traps_have_no_option_table(self):

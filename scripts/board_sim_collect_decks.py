@@ -49,7 +49,7 @@ class DeckConfig:
     ydk: str                        # 既定のデッキ
     goals: tuple[Goal, ...]         # やさしい順。最初が「核」、最後が「フル」
     judge: Callable[[dict, list[dict]], Judgement]   # (1 ターン目終了時の自分の盤面, 1 ターン目の行動) → 実戦判定
-    has_starter: Callable[[frozenset[int]], bool]    # 初手（同名をそろえた番号）に初動の札があるか
+    has_starter: Callable[[frozenset[int]], bool]    # 初手（同名をそろえた番号）に初動の札があるか。同じ手札には必ず同じ答えを返す
     main_recipe: Optional[Mapping[int, int]] = None  # 構築の取り違えを防ぐための枚数表（None なら調べない）
     extra_recipe: Optional[Mapping[int, int]] = None
     substitutes: Mapping[str, Source] = field(default_factory=dict)  # policy のうちホストで読めない評価（entry_attr:<名前>・eval_seed:<番号>）の控え
