@@ -86,6 +86,8 @@ class Rules:
         path = D.find_cdb(cdb)
         if path is None:
             raise M.Unavailable('cards.cdb がありません（--cdb で指定できます）')
+        if any(ch in str(path) for ch in '?#%'):
+            fail(path, 'cards.cdb のパスに ?・#・% は使えません（immutable=1 の URI が壊れるため）')
         try:
             self.db = POLICY.CardDB(path)
             self.policy = POLICY.load_policy(config.deck, policy_dir or POLICY.POLICY_DIR, self.db)
@@ -348,7 +350,8 @@ def run_draw(args: argparse.Namespace, policy_dir: Optional[Path]) -> int:
     data = {'schema': DRAW_SCHEMA, 'config': config.name, 'deck': deck_info(config, main, extra, ydk), 'seed': args.seed, 'count': args.count, 'counts': counts,
             'evaluation': {'sha256': sha(sorted(excluded)), 'distinct_hands': len(excluded), 'sources': evaluation,
                            'exclude': [s._asdict() for s in more]},
-            'learned': {'model': config.model, 'sha256': sha(sorted(learned)), 'distinct_hands': len(learned), 'sources': learned_from},
+            'learned': {'model': config.model, 'model_sha256': list(config.model_sha256) if config.model_sha256 else None,
+                        'sha256': sha(sorted(learned)), 'distinct_hands': len(learned), 'sources': learned_from},
             'policy_sha256': rules.policy.files, 'hands': rows}
     with T.staged(out, folder=False) as tmp:
         tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1) + '\n', encoding='utf-8')
@@ -630,7 +633,14 @@ def run_play(args: argparse.Namespace, policy_dir: Optional[Path], open_session:
         check_engine_deck(draw['deck'], T.verify_module('gate', D.REPO / 'scripts/verify').MOUNTED_DECKS, rules)  # 重い読み込みの前に調べる
     session = (open_session or ModelSession)(config, model)
     check_engine_deck(draw['deck'], session.decks, rules)  # エンジンが実際に読むフォルダ
-    learned_matches = M.get(M.get(draw, 'learned', str(draw_path)), 'model', str(draw_path)) == config.model and model == find_asset(config.model).resolve()
+    learned_info = M.get(draw, 'learned', str(draw_path))
+    learned_matches = (
+        M.get(learned_info, 'model', str(draw_path)) == config.model
+        and config.model_sha256 is not None
+        and learned_info.get('model_sha256') == list(config.model_sha256)
+        and model == find_asset(config.model).resolve()
+        and (session.model.get('base_sha256'), session.model.get('head_sha256')) == config.model_sha256
+    )
     run = {'schema': RUN_SCHEMA, 'config': config.name, 'draw_sha256': sha(draw_path), 'orders': 1 + EXTRA_ORDERS, 'opponent': '同じデッキ・パスのみ',
            'model': session.model, 'learned_hands_match_model': learned_matches, 'engine': session.engine,
            'policy_sha256': rules.policy.files, 'evaluation_sha256': draw['evaluation']['sha256']}
@@ -782,6 +792,8 @@ def run_classify(args: argparse.Namespace, policy_dir: Optional[Path]) -> int:
     if not isinstance(run, dict) or run.get('schema') != RUN_SCHEMA or run.get('draw_sha256') != sha(args.draw) or run.get('config') != config.name \
             or not isinstance(run.get('learned_hands_match_model'), bool):
         fail(args.play, 'この draw から作った play の出力ではありません')
+    if run.get('policy_sha256') != rules.policy.files or run.get('evaluation_sha256') != draw['evaluation']['sha256']:
+        fail(args.play, '方針（scripts/verify/policy）または評価手札が play のときと違います（同じ条件で classify するか、play をやり直してください）')
     journal = Journal(args.play / 'rows.jsonl')
     known = {(h['key'], n) for h in draw['hands'] for n in range(1 + EXTRA_ORDERS)}
     if extra := journal.results.keys() - known:

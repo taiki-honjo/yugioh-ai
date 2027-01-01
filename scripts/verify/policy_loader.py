@@ -53,7 +53,7 @@ class CardDB:
         self.path = Path(path)
         if not self.path.is_file():
             raise PolicyError(f'cards.cdb がない: {path}')
-        db = sqlite3.connect(f'{self.path.resolve().as_uri()}?immutable=1', uri=True)  # パスの ? や # で immutable が外れないよう符号化する
+        db = sqlite3.connect(f'file:{self.path}?immutable=1', uri=True)
         try:
             self.names = dict(db.execute('select id, name from texts'))
             rows = db.execute('select id, alias, type from datas').fetchall()

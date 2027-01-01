@@ -55,6 +55,7 @@ class DeckConfig:
     substitutes: Mapping[str, Source] = field(default_factory=dict)  # policy のうちホストで読めない評価（entry_attr:<名前>・eval_seed:<番号>）の控え
     learned: tuple[Source, ...] = ()                 # model が学習した手札
     model: str = ''                                  # 既定のモデル（manifest.json のあるフォルダ）
+    model_sha256: Optional[tuple[str, str]] = None   # 既定モデルの (base.flax_model, chain-head.flax_model) の sha256
 
 
 # --- 三幻魔 ---
@@ -134,7 +135,8 @@ def sacred_beasts(name: str, ydk: str, main: dict[int, int], extra: dict[int, in
         substitutes={'entry_attr:CASES': Source(SACRED_BEASTS_EVAL, 'opening', column=3),
                      'entry_attr:DT.CASES': Source(SACRED_BEASTS_EVAL, 'doc', column=2)},
         learned=(Source(f'{SACRED_BEASTS_RUNS}/set-20261212/demos', split='train'), Source(f'{SACRED_BEASTS_RUNS}/set-20261213/demos', split='train')),
-        model=f'{SACRED_BEASTS_RUNS}/run-20261213/checkpoints/004065099-s0110')
+        model=f'{SACRED_BEASTS_RUNS}/run-20261213/checkpoints/004065099-s0110',
+        model_sha256=('5a17c170c03ffa39d8fbb27d8ff6c35fd3e37fbd6f224dcbd7004487b702a0a4', '4ab6720628e8e1f2f8ee44ed13699d6284da835c0b1beebc5fff718cfb5d7431'))
 
 
 CONFIGS: dict[str, DeckConfig] = {c.name: c for c in (

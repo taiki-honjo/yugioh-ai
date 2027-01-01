@@ -37,7 +37,7 @@ CONFIG = K.DeckConfig(
     goals=(K.Goal('core', '核', (CORE,)), K.Goal('full', 'フル', (CORE, EXTRA_GOAL))),
     main_recipe=dict(Counter(MAIN)), extra_recipe=dict(Counter(EXTRA)),
     substitutes={'entry_attr:CASES': K.Source('eval/copy.json', 'opening', column=2)},
-    learned=(K.Source('learned.json'),), model='model')
+    learned=(K.Source('learned.json'),), model='model', model_sha256=('b1', 'h1'))
 EVAL_SETS = [{'path': 'eval/demos', 'split': 'validation', 'role': 'recall'}, {'path': 'eval/final.json', 'key': 'splits.final', 'role': 'heldout'},
              {'entry_attr': 'CASES', 'role': 'recall'}]
 
@@ -67,8 +67,9 @@ NOTHING, HALF, FULL = board(), board(CORE), board(CORE, EXTRA_GOAL, TRAP)
 class FakeSession:
     """筋書きどおりに動くエンジンとモデル。plan(手札キー, 何回目の山札順か) が、最終盤面か、起こす異常を返す。"""
 
-    def __init__(self, plan, decks, model='m1'):
-        self.plan, self.decks, self.model, self.engine = plan, decks, {'id': model}, {'native_sha256': 'n'}
+    def __init__(self, plan, decks, model='m1', weights=('b1', 'h1')):
+        self.plan, self.decks, self.engine = plan, decks, {'native_sha256': 'n'}
+        self.model = {'id': model, 'base_sha256': weights[0], 'head_sha256': weights[1]}
         self.lua_first = False
         self.opened, self.played, self.closed, self.errors, self.orders = [], [], 0, 0, {}
 
@@ -187,8 +188,8 @@ class Base(unittest.TestCase):
         self.write('draw.json', data)
         return data
 
-    def play(self, plan, *more, want=0, decks=None, model='m1', lua_first=False):
-        session = FakeSession(plan if callable(plan) else lambda k, n: plan, decks or self.d / 'decks', model)
+    def play(self, plan, *more, want=0, decks=None, model='m1', weights=('b1', 'h1'), lua_first=False):
+        session = FakeSession(plan if callable(plan) else lambda k, n: plan, decks or self.d / 'decks', model, weights)
         session.lua_first = lua_first
         data = json.loads((self.d / 'draw.json').read_text(encoding='utf-8'))
         session.orders = {h['key']: h['order_seeds'] for h in data['hands']}
@@ -322,17 +323,17 @@ class DrawTest(Base):
             self.assertTrue(call.args[0].startswith('file:') and call.args[0].endswith('?immutable=1') and call.kwargs['uri'], call)
 
 
-    def test_cdb_path_is_encoded(self):
-        """? や # を含む場所の cards.cdb も immutable で開き、別名のファイルを作らない。"""
+    def test_cdb_path_with_uri_special_chars_stops(self):
+        """?・#・% を含むパスの cards.cdb は immutable=1 の URI が壊れるため開かずに止める。"""
         for name in ('cards?fixture.cdb', 'cards#1.cdb', 'cards%3f.cdb'):
             folder = self.d / f'cdb {name}'
             folder.mkdir()
             cdb = folder / name
             cdb.write_bytes(self.cdb.read_bytes())
             with mock.patch.object(sqlite3, 'connect', wraps=sqlite3.connect) as connect:
-                rules = C.Rules(CONFIG, str(cdb), self.d / 'policy')
-            self.assertEqual((rules.db.name(101), rules.cards.name(101)), ('カード101', 'カード101'))
-            self.assertEqual({c.args[0] for c in connect.call_args_list}, {cdb.resolve().as_uri() + '?immutable=1'})
+                with self.assertRaisesRegex(C.M.InputError, 'URI'):
+                    C.Rules(CONFIG, str(cdb), self.d / 'policy')
+            self.assertEqual(connect.call_count, 0)
             self.assertEqual([p.name for p in folder.iterdir()], [name])
 
 
@@ -602,11 +603,28 @@ class ClassifyTest(Base):
             self.assertEqual((rows[0]['category'], rows[0]['learned'], summary['model']['learned_hands_match_model']), (want, True, not more))
             self.assertEqual(summary['first_pass']['categories']['learned_hand'], int(not more))
             (self.d / 'play').rename(self.d / f'play-{name}')
+        # 同じパスでもモデルの中身（sha256）が差し替わったら、既定モデルの学習手札とはみなさない
+        self.hands(learned, learned=(learned,))
+        self.play(HALF, weights=('b2', 'h1'))
+        summary, rows, _ = self.classify(out='swapped')
+        self.assertEqual((rows[0]['category'], summary['model']['learned_hands_match_model']), ('full_unreached', False))
+        (self.d / 'play').rename(self.d / 'play-swapped')
         # 設定の既定モデルを変えたら、前の draw の learned はもう対応しない
         self.hands(learned, learned=(learned,))
         with mock.patch.dict(K.CONFIGS, {'fake': dataclasses.replace(CONFIG, model='new-model')}):
             self.play(HALF)
             self.assertEqual(self.classify(out='changed')[1][0]['category'], 'full_unreached')
+
+    def test_changed_policy_stops_classify(self):
+        """play の後で方針が変わったら、classify は未実行と誤報せず止める。"""
+        self.hands(H1)
+        self.play(FULL)
+        common = (self.d / 'policy/common.json').read_text(encoding='utf-8')
+        self.write('policy/common.json', {'schema': 1, 'hand_traps': [], 'gpu_tools': []})
+        self.assertIn('方針', self.classify(want=2))
+        self.assertFalse((self.d / 'classified').exists())
+        self.write('policy/common.json', common)
+        self.assertEqual(self.classify()[0]['first_pass']['success'], 1)
 
     def test_unset_trap_needs_a_zone(self):
         self.hands(H1)
@@ -626,7 +644,8 @@ class ClassifyTest(Base):
         data = self.hands(H1)
         self.play(FULL)
         got = self.classify()[0]
-        self.assertEqual((got['config'], got['complete'], got['model'], got['engine']), ('fake', True, {'id': 'm1', 'learned_hands_match_model': True}, {'native_sha256': 'n'}))
+        self.assertEqual((got['config'], got['complete'], got['model'], got['engine']),
+                         ('fake', True, {'id': 'm1', 'base_sha256': 'b1', 'head_sha256': 'h1', 'learned_hands_match_model': True}, {'native_sha256': 'n'}))
         self.assertEqual((got['deck'], got['evaluation'], got['learned']), (data['deck'], data['evaluation'], data['learned']))
         self.assertEqual((got['deck']['family'], got['deck']['main_sha256'], got['deck']['extra_sha256']), ('fake', C.sha(MAIN), C.sha(EXTRA)))
         self.assertEqual(got['draw'], {'sha256': C.sha(self.d / 'draw.json'), 'seed': 3, 'hands': 1, **data['counts']})
