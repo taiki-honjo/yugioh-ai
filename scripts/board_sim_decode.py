@@ -51,6 +51,12 @@ ENGINE_SHA256 = {
         'defs.bin': '3fa9397016befd77765601f360d4d750db5acb80e408f8e9aa4a45cc2dbe4dcf',
         'cards.json': '87f995c1908c60523703592e3ad6399b6d689905002bc6e30e17bc3a7d373e1a',
     },
+    '20261231-9312ea5b': {
+        'search_engine.mjs': '97c71aefd5b94c748388614ebb5faffcdf1af7598ae13f9f1740250f6f1d1ea5',
+        'search_engine.wasm': 'b8f7e51e4e9be4cdd67f490f1d7fedad04001a11f7c49985b2aedecc70ea568a',
+        'defs.bin': '62b5a501975e6a68aa953c99989f7e766996825041b1e6b45faa79bf1a67bed9',
+        'cards.json': '1fc12998466debef4eb3d11d8b7332b681930db2a490ba57ec740b8c2477c108',
+    },
 }
 REPLAY = Path(__file__).with_name('board_sim_replay.mjs')
 
