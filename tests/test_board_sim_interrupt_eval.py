@@ -50,6 +50,10 @@ def unselect(player, *cards):
     return (bytes([26, player, 0, 0, 1, 5, len(cards)]) + b''.join(card(*c) + b'\0' for c in cards) + b'\0').hex()
 
 
+def effect_yes_no(player, code):
+    return (bytes([12, player]) + card(code, player, MZONE) + bytes(5)).hex()
+
+
 def node(prompt, after=None, field=(), search=None):
     """場面。after は 応答 → 次の場面。search は、ここから探索を始めたときの報告。"""
     return {'prompt': prompt, 'next': {json.dumps(k, separators=(',', ':')) if isinstance(k, int) else k: v for k, v in (after or {}).items()},
@@ -57,7 +61,7 @@ def node(prompt, after=None, field=(), search=None):
 
 
 def found(*answers):
-    return 'stopped=goal goal_nodes=1 nodes=5\n0 | ' + ' '.join(f'i:{a}' for a in answers) + ' | x'
+    return 'stopped=goal goal_nodes=1 nodes=5\n0 | ' + (' '.join(f'i:{a}' for a in answers) or '-') + ' | x'
 
 
 NONE, TIME = 'stopped=complete nodes=3', 'stopped=time nodes=3'
@@ -191,8 +195,9 @@ class EvaluateTest(Base):
         self.assertEqual([(w['index'], w['at'], w['step'], w['status']) for w in ash['windows']], [(1, 1, 1, 'recovered'), (2, 2, 2, 'not_found')])
         self.assertEqual((ash['worst_window']['index'], ash['worst_window']['step']), (2, 2))
         first = ash['windows'][0]['variants'][0]
-        # 相手の発動（0）を含む全応答と、自分の応答だけの列。元の手順の残りがそのまま通るので、探索しない
-        self.assertEqual((first['method'], first['answers'], first['responses'], first['prefix']), ('original', [5, 7], [5, 0, 5, 7], [5, 0]))
+        # 相手の発動（0）を含む全応答と、自分の応答だけの列。応答の番号は元と同じまま通るので探索しないが、発動するカードが違うので「元の手順のまま」ではない
+        self.assertEqual((first['method'], first['answers'], first['responses'], first['prefix']), ('reused', [5, 7], [5, 0, 5, 7], [5, 0]))
+        self.assertEqual(ash['recovered_by_original'], 0)
         self.assertEqual(first['steps'][0], '灰流うららの効果を発動')
         self.assertEqual(report['settings']['traps'], ['ash'])
         self.assertIn('手順2', self.text)
@@ -225,7 +230,7 @@ class EvaluateTest(Base):
         window, = veiler['windows']
         self.assertEqual([(v['status'], v['choices'], v['chain_chance']) for v in window['variants']],
                          [('recovered', f'カード{OTHER}（メインモンスターゾーン1）', True), ('not_found', f'カード{GOAL}（メインモンスターゾーン2）', True)])
-        self.assertEqual((window['status'], window['variants'][0]['answers']), ('not_found', [-1, 5, 7]))
+        self.assertEqual((window['status'], window['variants'][0]['answers'], window['variants'][0]['method']), ('not_found', [-1, 5, 7], 'original'))
 
     def test_no_window(self):
         droll = self.report('--traps', 'droll')['routes'][0]['traps']['droll']
@@ -244,7 +249,83 @@ class EvaluateTest(Base):
             self.install(game)
             first = self.report('--traps', 'ash')['routes'][0]['traps']['ash']['windows'][0]
             self.assertEqual(first['status'], want)
-            self.assertEqual(len(first['variants'][0]['outcomes']), 2)
+            if want == 'recovered':
+                self.assertEqual(len(first['variants'][0]['outcomes']), 2)
+            else:  # 見つけた手順が、相手の選択によっては届かないだけ。エラーでも、証明済みでもない
+                self.assertEqual((first['variants'][0]['reason'], first['variants'][0]['proven']), ('opponent_dependent', False))
+
+    def first_window(self, *argv, code=0, route=(5, 5, 7), **nodes):
+        """GAME の場面を差し替えて評価した、最初の窓の結果。"""
+        game = json.loads(json.dumps(GAME))
+        game['nodes'].update(nodes)
+        self.install(game)
+        self.trap = self.report('--traps', 'ash', '--windows', 'all', *argv, code=code, routes=[self.write_route(route=route)])['routes'][0]['traps']['ash']
+        return self.trap['windows'][0]
+
+    def test_goal_before_the_interruption_resolves_is_not_recovery(self):
+        """妨害の処理が残っている間だけ目標を満たす盤面は、空の手順が見つかっても立て直しにしない。"""
+        lost = node(idle(), {7: 'dead'}, [OTHER], search=NONE)
+        for prompt, decline in ((chain(0, B), -1), (effect_yes_no(0, B), 0), (select(0, (B, 0, HAND)), None)):
+            window = self.first_window(code=1, r1=node(prompt, {decline: 'lost'} if decline is not None else {}, [GOAL], search=found()), lost=lost)
+            self.assertEqual((window['status'], self.trap['recovery_rate']), ('error', 0.0))
+            self.assertIn('検証に通りません', window['variants'][0]['error'])
+
+    def test_goal_after_the_interruption_resolves_is_recovery(self):
+        window = self.first_window(r1=node(chain(0, B), {-1: 'kept'}, search=found()), kept=node(effect_yes_no(0, B), {0: 'm2'}))
+        row, = window['variants']
+        self.assertEqual((row['status'], row['method'], row['answers'], row['responses']), ('recovered', 'search', [-1, 0], [5, 0, -1, 0]))
+
+    def test_replay_needs_a_settled_board(self):
+        game = json.loads(json.dumps(GAME))
+        for prompt, ok in ((chain(0, B), False), (effect_yes_no(0, B), False), (chain(1, ASH), False), (idle(), True), (None, True)):
+            game['nodes']['r1'] = node(prompt, field=[GOAL])
+            self.install(game)
+            ctx = S.Context(self.root / 'engine' / VERSION, VERSION, D.Cards(None, LEDGER), S.DEFAULT_BUDGET)
+            share = E.route_share(json.loads(self.write_route().read_text(encoding='utf-8')), 'x')
+            with contextlib.nullcontext() if ok else self.assertRaisesRegex(D.RouteError, '処理が残っている'):
+                E.replay(share, ctx, [5, 0], {'hand': [ASH]})
+
+    def test_windows_after_the_last_response(self):
+        """最後の応答の直後（自分のチェーン確認を挟んだ後や、エンドフェイズも含む）に開く窓も撃つ。"""
+        last = node(chain(1, ASH), {-1: 'm2', 0: 'r2'})
+        for more in ({'m1a': node(idle(B), {5: 'a2'}), 'a2': last}, {'m1a': node(idle(B), {5: 'own'}), 'own': node(chain(0, A), {-1: 'a2'}), 'a2': last}):
+            self.first_window(route=(5, 5), **more)
+            self.assertEqual([(w['index'], w['at'], w['step'], w['status']) for w in self.trap['windows']], [(1, 1, 1, 'recovered'), (2, 2, 2, 'not_found')])
+        # ターン終了後に撃たれても、目標を満たしたままなら立て直し。崩れたなら、証明済みの「見つからず」
+        for after, want in (('end', ('recovered', 'original', [], False)), ('dead', ('not_found', None, None, True))):
+            self.first_window(a2=node(idle(), {7: 'e'}, [GOAL]), e=node(chain(1, ASH), {-1: 'end', 0: after}, [GOAL]))
+            window = self.trap['windows'][1]
+            row, = window['variants']
+            self.assertEqual((window['at'], row['status'], row['method'], row.get('answers'), row['proven']), (3, *want))
+
+    def test_unfinished_route_is_reported(self):
+        """手順がカードを選ぶ途中で終わるなら、窓を黙って落とさずにエラーにする。"""
+        self.install({**GAME, 'nodes': {**GAME['nodes'], 'm1a': node(idle(B), {5: 'pick'}), 'pick': node(select(0, (B, 0, HAND)))}})
+        ash = self.report('--traps', 'ash', code=1, routes=[self.write_route(route=(5, 5))])['routes'][0]['traps']['ash']
+        self.assertEqual(ash['status'], 'error')
+        self.assertIn('処理の途中', ash['error'])
+
+    def test_original_means_the_same_actions(self):
+        """応答の番号が同じでも、カード・効果・対象のどれかが違えば original と数えない。"""
+        window = self.first_window(r1=node(idle(B), {5: 'm2'}))
+        self.assertEqual((window['variants'][0]['method'], self.trap['recovered_by_original']), ('original', 1))
+        other_effect = bytearray.fromhex(idle(B))
+        other_effect[-7] = 1  # 説明番号（効果の区別）だけを変える
+        for prompt in (idle(OTHER), other_effect.hex()):
+            self.assertEqual(self.first_window(r1=node(prompt, {5: 'm2'}))['variants'][0]['method'], 'reused')
+            self.assertEqual(self.trap['recovered_by_original'], 0)
+        # 対象だけが違う: B の発動の後に、元は OTHER を、妨害の後は GOAL を選ぶ
+        pick = {name: node(select(0, (code, 0, MZONE)), {'[1,0]': after}) for name, code, after in
+                (('p0', OTHER, 'm2'), ('pa', OTHER, 'a2'), ('px', GOAL, 'm2'), ('py', OTHER, 'm2'))}
+        for target, want in (('px', 'reused'), ('py', 'original')):
+            window = self.first_window(route=(5, 5, [1, 0], 7), m1=node(idle(B), {5: 'p0'}), m1a=node(idle(B), {5: 'pa'}), r1=node(idle(B), {5: target}), **pick)
+            self.assertEqual((window['variants'][0]['method'], self.trap['recovered_by_original']), (want, int(want == 'original')))
+
+    def test_unproven_chain_line_is_kept(self):
+        """チェーンせずに受けると対象によって届かないとき、チェーンする手順が時間切れなら、証明済みにしない。"""
+        target = select(1, (OTHER, 0, MZONE, 0), (GOAL, 0, MZONE, 1))
+        window = self.first_window('--timeout', '0.3', r1=node(chain(0, B), {-1: 'x', 0: 'm2'}, search=TIME), x=node(target, {'[1,0]': 'm1', '[1,1]': 'r2'}))
+        self.assertEqual((window['status'], window['variants'][0]['proven'], self.trap['counts']['timeout']), ('timeout', False, 1))
 
     def test_goal_and_stage(self):
         goal = json.dumps({'field': [OTHER]})  # 偽エンジンの探索は元の目標の手順を返すので、窓 1 は検証で落ちて終了コード 1 になる
@@ -291,6 +372,26 @@ class SafetyTest(Base):
             done = subprocess.run([self.node, str(E.SCAN), str(self.root / 'engine' / VERSION)], input=b'{}', capture_output=True, timeout=60, env={'PATH': os.environ['PATH'], **env})
             self.assertNotEqual(done.returncode, 0)
             self.assertIn('隔離を確認できません', done.stderr.decode())
+
+    def test_host_namespace_is_validated(self):
+        """ホスト側の値の形が違えば、3 本とも動かない。妨害ありの再生は、値が無くても動かない。"""
+        def start(script, env, payload):
+            done = subprocess.run([self.node, str(script), str(self.root / 'engine' / VERSION)], input=json.dumps(payload).encode(), capture_output=True, timeout=60,
+                                  env={'PATH': os.environ['PATH'], **env})
+            return done.returncode, done.stderr.decode()
+        plain = {'deck': [B], 'hand': [A], 'extra': [], 'route': []}
+        for value in ('', 'x', '1', 'net:[]', 'net:[1]x', ' net:[1]', 'mnt:[1]'):
+            for script in (E.SCAN, S.SEARCH, D.REPLAY):
+                code, err = start(script, {'BOARD_SIM_HOST_NET_NS': value}, plain)
+                self.assertNotEqual(code, 0, (script.name, value))
+                self.assertIn('隔離を確認できません', err)
+        for more in ({'opponent': {'hand': [ASH]}}, {'prefix': []}):
+            code, err = start(D.REPLAY, {}, {**plain, **more})
+            self.assertNotEqual(code, 0)
+            self.assertIn('BOARD_SIM_HOST_NET_NS', err)
+        self.install({**GAME, 'start': {**GAME['start'], '0': 'm0'}})
+        self.assertEqual(start(D.REPLAY, {}, plain)[0], 0)  # 妨害の無い再生は、これまでどおり隔離なしの指定でも動く
+        self.assertEqual(start(D.REPLAY, {'BOARD_SIM_HOST_NET_NS': 'net:[1]'}, {**plain, 'opponent': {'hand': [ASH]}})[0], 0)
 
     def test_engine_digest(self):
         (self.root / 'engine' / VERSION / 'search_engine.wasm').write_text('tampered')
@@ -365,8 +466,13 @@ class ScanTest(Base):
         self.assertIn('対応していない', self.scan('fire', {'window': 0}, game=game)[0]['failed'])
         self.install(GAME)
         self.assertIn('応答 1', self.scan('windows', {}, route=(5, 9))[0]['error'])
+        game['nodes']['r1'] = node(select(1, (OTHER, 0, MZONE, 0), (GOAL, 0, MZONE, 1)), {'[1,0]': 'm2', '[1,1]': 'dead'})
+        half, = self.scan('check', {'prefix': [5, 0], 'answers': [7]}, game=game)
+        self.assertEqual((half['ok'], half['dependent'], half['routes']), (False, True, []))  # 2 つ目の選択でだけ、応答が通らない
+        self.install(GAME)
         bad, good = self.scan('check', {'prefix': [5, 0], 'answers': [5, 8]}, {'prefix': [5, 0], 'answers': [5, 7]})
-        self.assertEqual((bad['ok'], good['ok'], good['routes']), (False, True, [[5, 0, 5, 7]]))
+        self.assertFalse(bad['dependent'])
+        self.assertEqual((bad['ok'], good['ok'], good['routes']), (False, True, [{'responses': [5, 0, 5, 7], 'answers': [5, 7]}]))
 
     def test_branch_limit(self):
         game = json.loads(json.dumps(GAME))
@@ -374,14 +480,53 @@ class ScanTest(Base):
         game['nodes'].update(r1=node(options, {i: 'y' for i in range(9)}), y=node(options, {i: 'm1' for i in range(9)}))
         self.assertIn('多すぎます', self.scan('fire', {'window': 0}, game=game)[0]['failed'])
 
+    def picks(self, **nodes):
+        """うららの処理で相手が選ぶ組。→ (応答の一覧, 結果)"""
+        result, = self.scan('fire', {'window': 0}, game={**GAME, 'nodes': {**GAME['nodes'], **nodes}})
+        return [v['prefix'][2:] for v in result.get('variants', [])], result
+
+    def test_every_number_of_cards_is_tried(self):
+        """1〜2 枚のように幅のある選択は、合法な枚数の組を全部試す。"""
+        cards = [(OTHER, 0, MZONE, 0), (GOAL, 0, MZONE, 1), (A, 0, MZONE, 2)]
+
+        def table(*answers):
+            return {json.dumps(a, separators=(',', ':')): 'm1' for a in answers}
+        singles, pairs, triple = [[1, 0], [1, 1], [1, 2]], [[2, 0, 1], [2, 0, 2], [2, 1, 2]], [[3, 0, 1, 2]]
+        for low, high, want in ((1, 2, singles + pairs), (2, 2, pairs), (2, 3, pairs + triple), (0, 1, [[0], *singles]), (1, 9, singles + pairs + triple)):
+            got, result = self.picks(r1=node(select(1, *cards, low=low, high=high), table(*want)))
+            self.assertEqual(got, [[a] for a in want])
+        choices = [[c['code'] for c in v['choices']] for v in result['variants']]
+        self.assertEqual((choices[0], choices[3], choices[6]), ([OTHER], [OTHER, GOAL], [OTHER, GOAL, A]))
+        # 場に無い同名は、枚数だけを区別する。相手のカードが混ざっていても、組を落とさない
+        self.assertEqual(self.picks(r1=node(select(1, (A, 0, GRAVE), (A, 0, GRAVE, 1), (ASH, 1, GRAVE), high=2), table([1, 0], [1, 2], [2, 0, 1], [2, 0, 2])))[0],
+                         [[[1, 0]], [[1, 2]], [[2, 0, 1]], [[2, 0, 2]]])
+
+    def test_one_by_one_selection_can_stop_early(self):
+        first, second = (OTHER, 0, MZONE, 0), (GOAL, 0, MZONE, 1)
+        stop = bytearray.fromhex(unselect(1, second))
+        stop[2] = 1  # ここで選び終えてもよい
+        got, _ = self.picks(r1=node(unselect(1, first, second), {'[1,0]': 's', '[1,1]': 'm1'}), s=node(stop.hex(), {'[1,0]': 'm1', -1: 'm1'}))
+        self.assertEqual(got, [[[1, 0], [1, 0]], [[1, 0], -1], [[1, 1]]])
+
+    def test_too_many_selections_is_an_error(self):
+        """組が上限を超えたら、途中までの組で結果を出さない。"""
+        cards = [(A, 0, MZONE, i) for i in range(7)]
+        got, result = self.picks(r1=node(select(1, *cards, high=7)))  # 127 通り
+        self.assertEqual(got, [])
+        self.assertIn('多すぎます', result['failed'])
+        self.install({**GAME, 'nodes': {**GAME['nodes'], 'r1': node(select(1, *cards, high=7))}})
+        ash = self.report('--traps', 'ash', code=1)['routes'][0]['traps']['ash']
+        self.assertEqual((ash['windows'][0]['status'], ash['status']), ('error', 'error'))
+
     def test_bad_output(self):
         good = {'results': [{'windows': [{'at': 1, 'description': 0}], 'error': None}]}
         self.assertEqual(E.parse_scan(json.dumps(good).encode(), 'windows', 1), good['results'])
         fire = {'at': 0, 'fired': 1, 'variants': [{'prefix': [1], 'choices': [], 'ended': False, 'outcomes': []}]}
         E.parse_scan(json.dumps({'results': [fire]}).encode(), 'fire', 1)
         for mode, rows in (('windows', []), ('windows', [5]), ('windows', [{'windows': [{'at': -1, 'description': 0}], 'error': None}]), ('windows', [{'failed': 5}]),
-                           ('fire', [{**fire, 'variants': []}]), ('fire', [{**fire, 'variants': [{'prefix': ['x']}]}]), ('check', [{'ok': True, 'error': None, 'routes': []}]),
-                           ('check', [{'ok': True, 'error': None, 'routes': [[0] * (D.MAX_RESPONSES + 1)]}])):
+                           ('fire', [{**fire, 'variants': []}]), ('fire', [{**fire, 'variants': [{'prefix': ['x']}]}]), ('check', [{'ok': True, 'dependent': False, 'error': None, 'routes': []}]),
+                           ('check', [{'ok': True, 'dependent': False, 'error': None, 'routes': [[0]]}]),
+                           ('check', [{'ok': True, 'dependent': False, 'error': None, 'routes': [{'answers': [], 'responses': [0] * (D.MAX_RESPONSES + 1)}]}])):
             with self.assertRaises(D.RouteError, msg=(mode, rows)):
                 E.parse_scan(json.dumps({'results': rows}).encode(), mode, 1)
         for data in (b'', b'[]', b'\xff', b'[' * 200000):
@@ -405,6 +550,27 @@ class WindowTest(unittest.TestCase):
         rows = [{'status': s, 'n': n} for n, s in enumerate(('recovered', 'timeout', 'not_found', 'not_found'))]
         self.assertEqual(E.worst(rows)['n'], 2)
         self.assertEqual(E.worst([*rows, {'status': 'error', 'n': 9}])['n'], 9)
+
+    def test_worst_prefers_proven(self):
+        rows = [{'status': 'timeout', 'proven': False}, {'status': 'not_found', 'proven': False}, {'status': 'not_found', 'proven': True}]
+        self.assertIs(E.worst(rows), rows[2])  # 相手が選べる 1 つで届かないと証明できれば、十分
+
+    def test_own_choices_are_aggregated(self):
+        """チェーンする・しないの結果の全部の組み合わせ。未確定が 1 つでもあれば proven にしない。"""
+        kinds = [('recovered', False), ('timeout', False), ('error', False), ('not_found', False), ('not_found', True)]
+        for outcomes in (1, 2):
+            variant = {'prefix': ['chain'], 'choices': [], 'ended': False, 'outcomes': [{'prefix': [i], 'choices': [], 'ended': False} for i in range(outcomes)]}
+            for chained in kinds:
+                for passed in kinds:
+                    def solve(share, ctx, opponent, node, fired, rest):
+                        # 2 つに分かれるときは、2 つ目だけを passed にする
+                        status, proven = chained if node is variant else passed if node['prefix'] == [outcomes - 1] else kinds[0]
+                        return {'prefix': node['prefix'], 'status': status, 'proven': proven, 'method': 'original' if node['prefix'] == [0] else 'search'}
+                    with mock.patch.object(E, 'solve', solve):
+                        row = E.solve_variant({}, None, {}, variant, 0, E.Rest([], []))
+                    self.assertEqual((row['status'], row['proven']), min(chained, passed, key=kinds.index), (outcomes, chained, passed))
+                    if outcomes == 2 and passed == kinds[0]:
+                        self.assertEqual(row['method'], 'search')  # 片方だけ元の手順のままなら、original にしない
 
     def test_trap_cards_fit(self):
         for trap in C.TRAPS.values():

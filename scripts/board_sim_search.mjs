@@ -40,8 +40,9 @@ const PLAN_API = ['_se_plan_deck_new', '_se_plan_deck_free', '_se_planner_new', 
 
 const hostNetNs = process.env.BOARD_SIM_HOST_NET_NS;
 const currentNetNs = readlinkSync('/proc/self/ns/net');
-if (!hostNetNs || !/^net:\[[0-9]+\]$/.test(currentNetNs) || currentNetNs === hostNetNs) {
-  throw new Error(`ネットワーク名前空間の隔離を確認できません (${currentNetNs})`);
+const isNetNs = (v) => /^net:\[[0-9]+\]$/.test(v);
+if (!hostNetNs || !isNetNs(hostNetNs) || !isNetNs(currentNetNs) || currentNetNs === hostNetNs) {
+  throw new Error(`ネットワーク名前空間の隔離を確認できません (${currentNetNs}、ホスト ${hostNetNs})`);
 }
 
 const isCount = (v, max) => Number.isInteger(v) && v >= 0 && v <= max;

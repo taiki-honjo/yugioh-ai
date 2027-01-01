@@ -5,10 +5,12 @@
 //
 //   mode "windows": route, cases:[{code, opponent}]          → 誘発ごとに、窓の一覧 [{at, description}]。at は、次に入れる route の応答の番号
 //   mode "fire":    route, cases:[{code, opponent, window}]  → 窓ごとに、相手の選択の組（variants）と、そこまでの全応答（prefix）
-//   mode "check":   cases:[{opponent, prefix, answers}]      → prefix の後に自分の応答 answers を入れ、相手の選択の全通りで最後まで進むか
+//   mode "check":   cases:[{opponent, prefix, answers}]      → prefix の後に自分の応答 answers を入れ、相手の選択の全通りで、処理が終わるまで進むか
 //
-// 相手の方針: 指定した窓のほかでは何も発動しない。誘発の処理で相手が選ぶもののうち、自分（先攻）のカードを選ぶもの（対象・破壊など）と選択肢は
-// 全通りに分ける。相手自身のカードは上限まで先頭から選び、置き場所・表示形式は最初の合法なもの、処理の中の「はい・いいえ」は「はい」に決める。
+// 手順の応答を使い切っても、チェーンや効果の処理が残っていれば、自分は何もせずに、次の自分のメインフェイズの操作待ちかターン終了まで進める（settle）。
+//
+// 相手の方針: 指定した窓のほかでは何も発動しない。誘発の処理で相手が選ぶもののうち、自分（先攻）のカードを選べるもの（対象・破壊など）と選択肢は、
+// 選べる枚数（最小〜最大）も含めて全通りに分ける。相手自身のカードは上限まで先頭から選び、置き場所・表示形式は最初の合法なもの、処理の中の「はい・いいえ」は「はい」に決める。
 import { readFileSync, readlinkSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -16,16 +18,17 @@ import { pathToFileURL } from 'node:url';
 const BUFFER = 65536;
 const DUMMY_DECK = 20; // board_sim_replay.mjs と同じ
 const MAX_RESPONSES = 1000; // board_sim_decode.py と同じ
-const MAX_BRANCHES = 64; // 1 つの窓・1 回の確認での、相手の選択の組の上限
+const MAX_BRANCHES = 64; // 1 つの窓・1 回の確認での、相手の選択の組の上限。超えたら、黙って減らさずに失敗にする
 const MAX_CASES = 4096;
 const MAX_OUTPUT = 15 * 1024 * 1024;
 const PILES = [['deck', 55], ['hand', 5], ['extra', 15]];
-const CHAIN = 16;
+const CHAIN = 16, IDLE = 11, EFFECT_YES_NO = 12;
 
 const hostNetNs = process.env.BOARD_SIM_HOST_NET_NS;
 const currentNetNs = readlinkSync('/proc/self/ns/net');
-if (!hostNetNs || !/^net:\[[0-9]+\]$/.test(currentNetNs) || currentNetNs === hostNetNs) {
-  throw new Error(`ネットワーク名前空間の隔離を確認できません (${currentNetNs})`);
+const isNetNs = (v) => /^net:\[[0-9]+\]$/.test(v);
+if (!hostNetNs || !isNetNs(hostNetNs) || !isNetNs(currentNetNs) || currentNetNs === hostNetNs) {
+  throw new Error(`ネットワーク名前空間の隔離を確認できません (${currentNetNs}、ホスト ${hostNetNs})`);
 }
 
 const need = (ok, what) => { if (!ok) throw new Error(`入力が不正です: ${what}`); };
@@ -126,36 +129,60 @@ function offered(prompt, code) {
   return out;
 }
 
-/** 誘発の処理で相手が選ぶもの。[{tries: [順に試す応答], card?|option?}]。2 つ以上なら、全通りに分ける。 */
+/** 場に無いカードと、同じモンスターの X素材は、同名なら区別しない。 */
+const cardKey = ({ code, controller, location, sequence }) => `${controller}:${location}:${location & 12 ? sequence : ''}:${code}`;
+
+function grouped(cards) {
+  const out = new Map();
+  cards.forEach((card, i) => out.set(cardKey(card), [...(out.get(cardKey(card)) ?? []), i]));
+  return [...out.values()];
+}
+
+/** cards から min〜max 枚を選ぶ、区別できる組の全部。枚数の少ない順。 */
+function combinations(cards, min, max) {
+  const groups = grouped(cards), out = [];
+  const visit = (g, left, picked) => {
+    if (!left) {
+      if (out.length >= MAX_BRANCHES) throw new Error(`相手の選択の組が多すぎます（上限 ${MAX_BRANCHES}）`);
+      out.push(picked);
+      return;
+    }
+    if (groups.slice(g).reduce((sum, group) => sum + group.length, 0) < left) return;
+    for (let n = Math.min(left, groups[g].length); n >= 0; n -= 1) visit(g + 1, left - n, [...picked, ...groups[g].slice(0, n)]);
+  };
+  for (let size = min; size <= Math.min(max, cards.length); size += 1) visit(0, size, []);
+  return out;
+}
+
+/** 誘発の処理で相手が選ぶもの。[{tries: [順に試す応答], show?: [記録する選択]}]。2 つ以上なら、全通りに分ける。 */
 function opponentOptions(prompt) {
   const r = new Reader(prompt.data), { id } = prompt;
   r.pos = 2;
   const fixed = (...tries) => [{ tries }];
-  // 自分（先攻）のカードは 1 枚ずつ。場に無いカードは、同名なら 1 通りにまとめる
-  const mine = (cards) => {
-    const out = new Map();
-    cards.forEach((card, i) => {
-      const key = `${card.location}:${card.location & 12 ? card.sequence : card.code}`;
-      if (card.controller === 0 && !out.has(key)) out.set(key, { tries: [[1, i]], card });
-    });
-    return [...out.values()];
-  };
+  const mine = (cards) => cards.some((card) => card.controller === 0);
   if (id === CHAIN) return fixed(-1, 0); // 使わない。断れない効果だけ、先頭を処理する
-  if (id === 12) return fixed(0, 1); // 任意の誘発効果（マグナムート②など）は使わない。探索中のエンジンの答え方と同じ
+  if (id === EFFECT_YES_NO) return fixed(0, 1); // 任意の誘発効果（マグナムート②など）は使わない。探索中のエンジンの答え方と同じ
   if (id === 13) return fixed(1, 0);
   if (id === 15 || id === 20) {
     r.pos += 1;
     const min = r.u8(), max = r.u8(), cards = r.cards();
-    if (min <= 1 && mine(cards).length) return mine(cards);
-    const count = cards.every((c) => c.controller === 1) ? Math.min(max, cards.length) : min;
+    if (mine(cards)) {
+      return combinations(cards, min, max).map((picked) => (picked.length
+        ? { tries: [[picked.length, ...picked]], show: picked.map((i) => cards[i]) } : { tries: [[0], -1], show: [{ none: true }] }));
+    }
+    const count = Math.min(max, cards.length);
     return fixed([count, ...Array(count).keys()]);
   }
   if (id === 26) {
-    r.pos += 4;
-    const cards = r.cards();
-    return mine(cards).length ? mine(cards) : cards.length ? fixed([1, 0], -1) : fixed(-1);
+    const stoppable = r.u8() + r.u8() > 0; // ここで選び終えるか、やめられる
+    r.pos += 2;
+    const cards = r.cards(), selected = r.cards();
+    if (!mine([...cards, ...selected])) return cards.length ? fixed([1, 0], -1) : fixed(-1);
+    // 1 枚ずつ選ぶ問い合わせ。選び終える場合も 1 通りとして分ける（選び直しはしない）
+    return [...grouped(cards).map(([i]) => ({ tries: [[1, i]], show: [cards[i]] })),
+      ...(stoppable || !cards.length ? [{ tries: [-1], show: selected.length ? [] : [{ none: true }] }] : [])];
   }
-  if (id === 14) return Array.from({ length: r.u8() }, (_, i) => ({ tries: [i], option: i }));
+  if (id === 14) return Array.from({ length: r.u8() }, (_, i) => ({ tries: [i], show: [{ option: i }] }));
   if (id === 18 || id === 24) {
     const count = Math.max(1, r.u8()), mask = r.u32(), places = [];
     for (const [player, shift] of [[1, 0], [0, 16]]) {
@@ -188,28 +215,37 @@ function branches(opponent, play) {
       }
       asked += 1;
       if (!options[pick]?.tries.some((a) => game.respond(a))) throw new Error(`相手の選択をエンジンが受け付けません: MSG ${prompt.id}`);
-      const { card, option } = options[pick];
-      return options.length > 1 || card ? [{ ...(card ?? { option }), of: options.length }] : [];
+      return (options[pick].show ?? []).map((choice) => ({ ...choice, of: options.length }));
     };
     try { out.push(play(game, answer)); } finally { game.free(); }
   }
   return out;
 }
 
-/** 手順を、相手が何も使わずに再生する。相手に誘発が示されるたびに seen(at, offer, game) を呼び、true なら止まる。 */
+/** 手順の応答を使い切った後の、自分への問い合わせ。何もせずに処理を進める。進められなければ（カードを選ぶ途中など）、理由を投げる。 */
+function settle(game, prompt) {
+  if (prompt.id === CHAIN && (game.respond(-1) || (prompt.data[2] === 1 && game.respond(0)))) return; // 断れない 1 つだけの効果は、そのまま処理する
+  if (prompt.id === EFFECT_YES_NO && game.respond(0)) return;
+  throw new Error(`手順の応答を使い切りましたが、処理の途中（MSG ${prompt.id}）で終わっています`);
+}
+
+/** 手順を、相手が何も使わずに再生する。最後の応答の後も、次の自分の操作待ちかターン終了まで進める。
+ *  相手に誘発が示されるたびに seen(at, offer) を呼び、true なら止まる。 */
 function walk(game, code, seen) {
   let at = 0;
-  while (at < input.route.length) {
-    const prompt = game.prompt();
-    if (!prompt) return { at, error: 'エンジンが応答を求めていません' };
+  for (;;) {
+    const prompt = game.prompt(), finished = at === input.route.length;
+    if (!prompt && !finished) return { at, error: 'エンジンが応答を求めていません' };
+    if (!prompt || (finished && prompt.player === 0 && prompt.id === IDLE)) return { at };
     if (prompt.player === 1) {
       const offer = prompt.id === CHAIN ? offered(prompt, code) : [];
       if (offer.length && seen(at, offer[0])) return { at, stopped: true };
       if (![-1, 0].some((a) => game.respond(a))) return { at, error: `相手への問い合わせ（MSG ${prompt.id}）を進められません` };
+    } else if (finished) {
+      try { settle(game, prompt); } catch (e) { return { at, error: e.message }; }
     } else if (game.respond(input.route[at])) at += 1;
     else return { at, error: 'エンジンがこの応答を受け付けませんでした' };
   }
-  return { at };
 }
 
 function windows({ code, opponent }) {
@@ -252,21 +288,27 @@ function fire({ code, opponent, window }) {
   return { at: ends[0].at, fired: ends[0].fired, variants: [...groups.values()] };
 }
 
-/** 自分の応答を順に入れる。相手の選択の全通りで、どの応答も受け付けられ、使い切れば ok。routes は、相手の応答も含む全応答。 */
+/** 自分の応答を順に入れ、使い切ったら、次の自分の操作待ちかターン終了まで進める。相手の選択の全通りでそこまで進めば ok。
+ *  dependent は、受け付けられない応答があったが、相手の選択によっては最後まで進むこと。routes の responses は相手の応答も含む全応答、answers は自分の応答（使い切った後に進めた分も含む）。 */
 function check({ opponent, prefix, answers }) {
   let error = null;
   const routes = branches(opponent, (game, answer) => {
-    if (error) return null;
-    if (!prefix.every((a) => game.respond(a))) { error = '始める局面を作れません'; return null; }
+    if (!prefix.every((a) => game.respond(a))) throw new Error('始める局面を作れません');
+    const own = [];
     for (let i = 0; ;) {
       const prompt = game.prompt();
       if (prompt?.player === 1) { answer(prompt); continue; }
-      if (i === answers.length) return game.answers;
-      if (!prompt || !game.respond(answers[i])) { error = `自分の応答 ${i} を受け付けません`; return null; }
+      if (i === answers.length) {
+        if (!prompt || prompt.id === IDLE) return { responses: game.answers, answers: [...answers, ...own] };
+        settle(game, prompt);
+        own.push(game.answers.at(-1));
+        continue;
+      }
+      if (!prompt || !game.respond(answers[i])) { error ??= `自分の応答 ${i} を受け付けません`; return null; }
       i += 1;
     }
   });
-  return error ? { ok: false, error, routes: [] } : { ok: true, error: null, routes };
+  return error ? { ok: false, error, dependent: routes.some(Boolean), routes: [] } : { ok: true, error: null, dependent: false, routes };
 }
 
 const run = { windows, fire, check }[input.mode];

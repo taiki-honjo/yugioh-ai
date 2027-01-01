@@ -38,10 +38,19 @@ SCAN = Path(__file__).with_name('board_sim_interrupt_scan.mjs')
 CODE = (*S.CODE, SCAN, Path(__file__).resolve(), Path(C.__file__).resolve())  # 結果に影響するコード
 SCHEMA = 'board-sim-interrupt-eval/1'
 STATUSES = ('recovered', 'timeout', 'not_found', 'error')  # 後ろほど悪い。窓の結果は、相手の選択の組のうち最も悪いもの
+METHODS = ('original', 'reused', 'search')  # 元の手順のまま、応答の番号は元と同じだが操作の中身が違う、探索で見つけた
 DEFAULT_TIMEOUT = 20.0
 DEFAULT_WINDOWS = 3     # --windows representative のときの、誘発ごとの上限
 MAX_JOBS = 8
 NAMES = {'recovered': '立て直し', 'not_found': '見つからず', 'timeout': '時間切れ', 'error': 'エラー', 'no_window': '窓なし'}
+
+
+class Missed(D.RouteError):
+    """処理が終わるまで再生できたが、目標盤面を満たさない。"""
+
+
+class OpponentDependent(D.RouteError):
+    """相手の選択によっては届かない手順。"""
 
 
 class Route(NamedTuple):
@@ -49,6 +58,13 @@ class Route(NamedTuple):
     share: dict         # D.decode_share と同じ形。goal と zones は、調べる目標
     steps: list[dict]   # 誘発なしの再生から作った手順
     owner: list[int]    # 応答の番号 → 手順の番号
+    actions: list[Optional[dict]]   # 応答の番号 → 操作の中身（own_action）
+
+
+class Rest(NamedTuple):
+    """撃たれた後に残っている、元の手順。"""
+    answers: list           # 応答
+    actions: list[dict]     # 操作の中身（own_action。「発動しない」は除く）
 
 
 class Settings(NamedTuple):
@@ -146,7 +162,7 @@ def parse_scan(data: bytes, mode: str, count: int) -> list[dict]:
         return D.is_int(value) and value >= 0
 
     def is_choice(c: Any) -> bool:
-        return isinstance(c, dict) and is_count(c.get('of')) and (is_count(c.get('option')) or all(is_count(c.get(k)) for k in ('code', 'controller', 'location', 'sequence')))
+        return isinstance(c, dict) and is_count(c.get('of')) and (c.get('none') is True or is_count(c.get('option')) or all(is_count(c.get(k)) for k in ('code', 'controller', 'location', 'sequence')))
 
     def is_node(n: Any) -> bool:
         return (isinstance(n, dict) and is_answers(n.get('prefix')) and isinstance(n.get('ended'), bool)
@@ -166,7 +182,8 @@ def parse_scan(data: bytes, mode: str, count: int) -> list[dict]:
         if mode == 'fire':
             return (is_count(r.get('at')) and is_count(r.get('fired')) and isinstance(r.get('variants'), list) and bool(r['variants'])
                     and all(is_node(v) and isinstance(v.get('outcomes'), list) and all(map(is_node, v['outcomes'])) for v in r['variants']))
-        return (isinstance(r.get('ok'), bool) and is_text(r.get('error')) and isinstance(r.get('routes'), list) and all(map(is_answers, r['routes']))
+        return (isinstance(r.get('ok'), bool) and isinstance(r.get('dependent'), bool) and is_text(r.get('error')) and isinstance(r.get('routes'), list)
+                and all(isinstance(x, dict) and is_answers(x.get('responses')) and is_answers(x.get('answers')) for x in r['routes'])
                 and bool(r['routes']) == r['ok'])
 
     try:
@@ -180,45 +197,93 @@ def parse_scan(data: bytes, mode: str, count: int) -> list[dict]:
 
 
 def replay(share: dict, ctx: S.Context, answers: list, opponent: Optional[dict] = None) -> dict:
-    """探索とは別の隔離プロセスで全応答を再生し、目標に届くことを確かめる。→ D.describe_trace の結果。"""
+    """探索とは別の隔離プロセスで全応答を再生し、目標に届くことを確かめる。→ D.describe_trace の結果。
+
+    妨害あり（opponent）のときは、チェーンや効果の処理が全部終わった局面でだけ、目標を判定する。"""
     payload = {**D.engine_input(share, ctx.cards), 'route': answers, **({'opponent': opponent} if opponent else {})}
-    result = D.describe_trace(answers, D.run_engine(ctx.folder, payload, version=ctx.version), ctx.cards)
+    trace = D.run_engine(ctx.folder, payload, version=ctx.version)
+    result = D.describe_trace(answers, trace, ctx.cards)
     if result['status'] != 'complete':
         raise D.RouteError(f'最後まで再生できません: {result["error"]}')
+    if opponent and not is_settled(trace.get('next_prompt')):
+        raise D.RouteError('チェーンか効果の処理が残っているので、目標盤面を判定できません')
     if not D.goal_reached(share, result['final_board'], ctx.cards):
-        raise D.RouteError('最後まで再生しても、目標盤面を満たしません')
+        raise Missed('最後まで再生しても、目標盤面を満たしません')
     return result
+
+
+def is_settled(prompt: Any) -> bool:
+    """再生の最後の問い合わせ（next_prompt）が、ターン終了（None）か、自分のメインフェイズの操作待ちか。"""
+    if prompt is None:
+        return True
+    try:
+        parsed = D.parse_prompt(bytes.fromhex(prompt))
+    except (TypeError, ValueError) as e:
+        raise D.RouteError(f'再生の最後の問い合わせを読めません: {e}') from e
+    return parsed['kind'] == 'idle' and parsed['player'] == 0
 
 
 # --- 立て直し ---
 
-def verify(share: dict, ctx: S.Context, opponent: dict, node: dict, answers: list, fired: int) -> dict:
-    """node の局面から answers を入れると、その後の相手の選択がどれでも目標に届くことを確かめる。→ 記録する項目。"""
+def own_action(response: dict, cards: D.Cards) -> Optional[dict]:
+    """自分の操作の中身（発動したカードと効果、対象、場所など）を、比べられる形にする。相手の操作と「発動しない」は None。
+
+    応答の番号や候補の並び順は含めない。カードの位置は、場にあるときだけ比べる（手札などの並びは、妨害で変わり得る）。"""
+    action = response['action']
+    if response['candidates']['player'] != 0 or action['type'] == 'pass' or (action['type'] == 'no' and 'card' in action):
+        return None
+
+    def plain(value: Any) -> Any:
+        if isinstance(value, list):
+            return [plain(v) for v in value]
+        if not isinstance(value, dict):
+            return value
+        skip = {'index'} if 'code' not in value or value.get('location') in ('mzone', 'szone') else {'index', 'sequence'}
+        return {k: cards.canonical(v) if k == 'code' else plain(v) for k, v in value.items() if k not in skip}
+    return plain(action)
+
+
+def verify(share: dict, ctx: S.Context, opponent: dict, node: dict, answers: list, fired: int, actions: Optional[list[dict]] = None) -> dict:
+    """node の局面から answers を入れると、その後の相手の選択がどれでも目標に届くことを確かめる。→ 記録する項目。
+
+    actions（元の手順の残りの操作）を渡すと、どの再生でも操作の中身まで同じときだけ、method を original にする。"""
     done = scan(share, ctx, 'check', [{'opponent': opponent, 'prefix': node['prefix'], 'answers': answers}])[0]
     if reason := done.get('failed') or done.get('error'):
-        raise D.RouteError(reason)
-    results = [replay(share, ctx, route, opponent) for route in done['routes']]
+        raise (OpponentDependent if done.get('dependent') else D.RouteError)(reason)
+    results: list[dict] = []
+    missed: list[Missed] = []
+    for route in done['routes']:
+        try:
+            results.append(replay(share, ctx, route['responses'], opponent))
+        except Missed as e:
+            missed.append(e)
+    if missed:
+        raise OpponentDependent(f'相手の選択 {len(done["routes"])} 通りのうち {len(missed)} 通りで、目標盤面に届きません') if results else missed[0]
+    same = actions is not None and all(
+        [a for r in result['responses'][fired:] if (a := own_action(r, ctx.cards))] == actions for result in results)
     steps = [s for s in results[0]['steps'] if s['responses'][-1] >= fired]
-    return {'answers': answers, 'responses': done['routes'][0], 'opponent_branches': len(results),
-            'steps': [s['title'] for s in steps], 'final_board': results[0]['final_board']}
+    first = done['routes'][0]
+    return {'method': 'search' if actions is None else 'original' if same else 'reused', 'answers': first['answers'], 'responses': first['responses'],
+            'opponent_branches': len(results), 'steps': [s['title'] for s in steps], 'final_board': results[0]['final_board']}
 
 
-def solve(share: dict, ctx: S.Context, opponent: dict, node: dict, fired: int, rest: list) -> dict:
+def solve(share: dict, ctx: S.Context, opponent: dict, node: dict, fired: int, rest: Rest) -> dict:
     """1 つの局面から目標へ。まず元の手順の残りをそのまま続け、だめなら探索する。"""
     start = time.monotonic()
 
     def done(status: str, **more: Any) -> dict:
-        return {'status': status, 'method': None, 'reason': None, 'proven': False, 'nodes': 0, **more, 'elapsed_ms': round((time.monotonic() - start) * 1000)}
+        return {'prefix': node['prefix'], 'status': status, 'method': None, 'reason': None, 'proven': False, 'nodes': 0, **more, 'elapsed_ms': round((time.monotonic() - start) * 1000)}
 
-    if node['ended']:
-        return done('not_found', reason='turn_ended', proven=True)
-    for answers in (rest, [-1, *rest]):  # 自分にチェーンの機会が増えたときは、チェーンせずに続ける
+    # 自分にチェーンの機会が増えたときは、チェーンせずに続ける。ターンが終わっていれば、今の盤面がそのまま目標を満たすかだけを見る
+    for answers in ([],) if node['ended'] else (rest.answers, [-1, *rest.answers]):
         try:
-            return done('recovered', method='original', **verify(share, ctx, opponent, node, answers, fired))
+            return done('recovered', **verify(share, ctx, opponent, node, answers, fired, rest.actions))
         except D.EngineUnavailable:
             raise
-        except D.RouteError:
-            continue
+        except D.RouteError as e:
+            failure = e
+    if node['ended']:
+        return done('not_found', reason='turn_ended', proven=True) if isinstance(failure, Missed) else done('error', error=str(failure))
     payload = {**S.search_input(share, ctx), 'opponent': opponent, 'prefix': node['prefix']}
     try:
         code, out, err = D.run_isolated(ctx.folder, ctx.version, S.SEARCH, payload, timeout=ctx.budget['timeout'] + S.GRACE, limits=(S.MAX_STDOUT, D.MAX_STDERR))
@@ -239,36 +304,56 @@ def solve(share: dict, ctx: S.Context, opponent: dict, node: dict, fired: int, r
     failures = []
     for answers in found['routes']:
         try:
-            return done('recovered', method='search', **row, **verify(share, ctx, opponent, node, answers, fired))
+            return done('recovered', **row, **verify(share, ctx, opponent, node, answers, fired))
         except D.EngineUnavailable:
             raise
         except D.RouteError as e:
-            failures.append(str(e))
+            failures.append(e)
+    if all(isinstance(e, OpponentDependent) for e in failures):  # 手順は正しく動くが、立て直しとは言えない。ほかに手順が無いとも言えない
+        return done('not_found', **{**row, 'reason': 'opponent_dependent', 'proven': False})
     return done('error', **row, error=f'見つけた手順 {len(failures)} 本が、どれも検証に通りません: {failures[0]}')
 
 
 def worst(rows: list[dict]) -> dict:
-    """最も悪い結果。同じ悪さなら先のもの。"""
-    return max(rows, key=lambda r: STATUSES.index(r['status']))
+    """相手が選ぶときの結果: 最も悪いもの。同じ悪さなら、証明できたもの、先のものの順。"""
+    return max(rows, key=lambda r: (STATUSES.index(r['status']), bool(r.get('proven'))))
 
 
-def solve_variant(share: dict, ctx: S.Context, opponent: dict, variant: dict, fired: int, rest: list) -> dict:
+def best(rows: list[dict]) -> dict:
+    """自分が選ぶときの結果: 立て直せるものがあればそれ。無ければ、まだ分からないものを優先する。
+
+    全部の選択肢で「届かない」と証明できたときだけ、proven の not_found になる。"""
+    order = ('recovered', 'timeout', 'error', 'not_found')
+    return min(rows, key=lambda r: (order.index(r['status']), bool(r.get('proven'))))
+
+
+def solve_variant(share: dict, ctx: S.Context, opponent: dict, variant: dict, fired: int, rest: Rest) -> dict:
     """相手の選択の 1 組。自分にチェーンの機会があるときは、チェーンする・しないのどちらで立て直せてもよい。
 
-    誘発の処理中に相手の選択が分かれる（破壊する対象など）なら、チェーンせずに、そのどれになっても立て直せることを先に調べる。"""
+    チェーンの機会からの探索は、どのカードをチェーンする手順も、しない手順も含む。ただし、誘発の処理中に相手の選択が分かれる（破壊する対象など）と
+    きは、そのどれになっても立て直せることを、チェーンしない局面ごとに確かめる必要があるので、そちらを先に調べる。"""
     outcomes = variant['outcomes']
-    if len(outcomes) > 1:
+    if not outcomes:
+        return solve(share, ctx, opponent, variant, fired, rest)
+
+    def chained() -> dict:
+        return solve(share, ctx, opponent, variant, fired, rest)
+
+    def passed() -> dict:
         rows = [{**solve(share, ctx, opponent, o, fired, rest), 'choices': o['choices']} for o in outcomes]
-        bad = worst(rows)
+        bad = {k: v for k, v in worst(rows).items() if k != 'choices'}
+        if len(rows) == 1:
+            return bad
         if bad['status'] == 'recovered':
-            return {**bad, 'outcomes': rows}
-        chained = solve(share, ctx, opponent, variant, fired, rest)
-        return chained if chained['status'] == 'recovered' else {**bad, 'outcomes': rows}
-    row = solve(share, ctx, opponent, variant, fired, rest)
-    if row['status'] == 'error' and outcomes:
-        again = solve(share, ctx, opponent, outcomes[0], fired, rest)
-        return again if again['status'] == 'recovered' else row
-    return row
+            bad['method'] = max((r['method'] for r in rows), key=METHODS.index)  # 全部が元の手順のままのときだけ original
+        return {**bad, 'outcomes': rows}
+
+    rows = []
+    for attempt in (passed, chained) if len(outcomes) > 1 else (chained, passed):
+        rows.append(attempt())
+        if rows[-1]['status'] == 'recovered':
+            return rows[-1]
+    return best(rows)
 
 
 # --- 窓 ---
@@ -285,6 +370,8 @@ def pick_windows(windows: list[dict], mode: str, limit: int) -> list[int]:
 
 def choice_text(choices: list[dict], cards: D.Cards) -> str:
     def one(c: dict) -> str:
+        if 'none' in c:
+            return '選ばない'
         if 'option' in c:
             return f'選択肢{c["option"] + 1}'
         place = D.LOCATIONS.get(c['location'] & ~D.OVERLAY, '')
@@ -298,8 +385,8 @@ def evaluate_window(route: Route, ctx: S.Context, opponent: dict, window: dict, 
     base = {k: window[k] for k in ('index', 'at', 'step', 'title')}
     if 'failed' in shot:
         return {**base, 'status': 'error', 'error': shot['failed'], 'variants': []}
-    rest = route.share['route'][shot['at']:]
-    variants = [{'choices': choice_text(v['choices'], ctx.cards), 'chain_chance': bool(v['outcomes']), 'prefix': v['prefix'],
+    rest = Rest(route.share['route'][shot['at']:], [a for a in route.actions[shot['at']:] if a])
+    variants = [{'choices': choice_text(v['choices'], ctx.cards), 'chain_chance': bool(v['outcomes']),
                  **solve_variant(route.share, ctx, opponent, v, shot['fired'], rest)} for v in shot['variants']]
     for v in variants:
         for o in v.get('outcomes', []):
@@ -325,7 +412,7 @@ def prepare(head: dict, data: dict, goal: Optional[tuple], ctx: S.Context) -> Ro
     owner = [r['step'] for r in base['responses']]
     if goal:
         share = {**share, 'goal': goal[0], 'zones': goal[1]}
-    return Route(head, share, base['steps'], owner)
+    return Route(head, share, base['steps'], owner, [own_action(r, ctx.cards) for r in base['responses']])
 
 
 def find_windows(route: Route, traps: list[str], settings: Settings) -> dict[str, tuple[int, list[dict], Optional[str]]]:
