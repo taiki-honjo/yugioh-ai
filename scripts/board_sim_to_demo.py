@@ -210,7 +210,8 @@ def required_cards(data: dict, cards: D.Cards) -> Counter:
         picked = [] if action['type'] == 'unselect_cards' else [c for c in action.get('cards', ()) if c['controller'] == 0]
         held = [*picked, *(c for c in (*([action['card']] if 'card' in action else ()), *listed.get('selected', ()), *listed.get('mandatory', ())) if c['controller'] == 0)]
         need |= real(c['code'] for c in held)
-        need |= ((shown(sides[step - 1]) - moved) + real(c['code'] for c in held if hidden(c))) & stock
+        in_selected = real(c['code'] for c in listed.get('selected', ()) if c['controller'] == 0 and not hidden(c))
+        need |= ((shown(sides[step - 1]) - moved) + in_selected + real(c['code'] for c in held if hidden(c))) & stock
         moved += real(c['code'] for c in picked if not hidden(c))
     return need
 
@@ -331,14 +332,16 @@ def backrow(s: dict) -> dict[int, dict]:
     return {c['sequence']: c for c in s['cards'] if c['controller'] == 0 and D.LOCATIONS.get(c['location']) == 'szone' and c['sequence'] < 5}
 
 
-SEAT = ('to_play', 'turn_count', 'phase', 'message', 'chain_size')
-PICK = {'act': str, 'code': int, 'phase': str, 'spec': str, 'effect': int, 'place': int, 'finish': bool, 'position': int, 'number': int}
+SEAT = ('to_play', 'turn_player', 'turn_count', 'phase', 'message', 'chain_size')
+PICK = {'act': str, 'code': int, 'phase': str, 'spec': str, 'effect': int, 'place': int, 'finish': bool, 'position': int, 'number': int,
+        'race': int, 'attribute': int}
 
 
 def decision(s: dict, index: int) -> dict:
     """1 回の選択の中身（どちらの席も）。2 つのエンジンがどちらも出す項目だけ。play が残し、export が同じことを確かめる。"""
     a = s['actions'][index]
-    return {**{k: s[k] for k in SEAT}, 'options': len(s['actions']), 'index': index, 'pick': {**{k: a[k] for k in PICK}, 'response': a.get('response')}}
+    return {**{k: s.get(k, 0) if k == 'turn_player' else s[k] for k in SEAT}, 'options': len(s['actions']), 'index': index,
+            'pick': {**{k: a.get(k, 0) if k in ('race', 'attribute') else a[k] for k in PICK}, 'response': a.get('response')}}
 
 
 class Witness:
@@ -590,6 +593,7 @@ def check_decisions(line: dict, where: str) -> None:
         at = f'{where} の decisions[{n}]'
         M.need(isinstance(d, dict) and d.keys() == {*SEAT, 'options', 'index', 'pick'}, at, '項目が不正です')
         M.get_int(d, 'to_play', at, 0, 1)
+        M.get_int(d, 'turn_player', at, 0, 1)
         M.get_int(d, 'turn_count', at, 1, 1)
         for key in ('phase', 'chain_size'):
             M.get_int(d, key, at)
@@ -600,7 +604,8 @@ def check_decisions(line: dict, where: str) -> None:
         M.need(isinstance(pick, dict) and pick.keys() == {*PICK, 'response'} and all(type(pick[k]) is kind for k, kind in PICK.items())
                and (pick['response'] is None or D.is_int(pick['response'])), at, 'pick の項目か型が不正です')
     mine = [[d['index'], M.sig(d['pick'])] for d in rows if d['to_play'] == 0]
-    M.need(mine and line['mine'] == mine, where, 'mine が decisions の自分の手と違います')
+    raw_mine = line['mine']
+    M.need(isinstance(raw_mine, list) and bool(mine) and json.dumps(raw_mine) == json.dumps(mine), where, 'mine が decisions の自分の手と違います')
 
 
 def check_line(line: Any, where: str) -> None:
@@ -625,6 +630,16 @@ def check_line(line: Any, where: str) -> None:
     for key in ('summons', 'sets'):
         M.get_int(line, key, where)
     M.need(all(isinstance(line[k], kind) for k, kind in (('auto_sets', list), ('left_in_hand', dict), ('assumptions', list), ('note', str))), where, '記録用の項目の型が不正です')
+    for i, item in enumerate(line['auto_sets']):
+        at = f'{where} の auto_sets[{i}]'
+        M.need(isinstance(item, dict) and item.keys() == {'code', 'zone'}, at, 'code と zone が必要です')
+        M.get_int(item, 'code', at, 1, M.U32)
+        M.get_int(item, 'zone', at, 7, 11)
+    left = line['left_in_hand']
+    if left:
+        M.need(left.keys() == {'cards', 'free_zones'}, f'{where} の left_in_hand', 'cards と free_zones が必要です')
+        M.get_ints(left, 'cards', f'{where} の left_in_hand')
+        M.get_int(left, 'free_zones', f'{where} の left_in_hand', 0, 5)
     sha = M.get(line['board_sim'], 'route_sha256', f'{where} の board_sim')
     M.need(isinstance(sha, str) and re.fullmatch(r'[0-9a-f]{64}', sha), where, 'route_sha256 が不正です')
 
@@ -812,8 +827,11 @@ def to_text(r: dict) -> str:
 
 
 def output_path(out: Path) -> Path:
-    M.need(not os.path.lexists(out) and out.resolve().parent.is_dir(), str(out), '既にあるか、親フォルダがありません')
-    return out.resolve()
+    M.need(out.name not in ('', '.', '..'), str(out), '出力先の名前が不正です')
+    parent = out.parent.resolve()
+    target = parent / out.name
+    M.need(parent.is_dir() and not os.path.lexists(target), str(out), '既にあるか、親フォルダがありません')
+    return target
 
 
 def read_input(path: Path) -> str:

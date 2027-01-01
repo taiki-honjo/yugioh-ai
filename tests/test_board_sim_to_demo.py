@@ -652,5 +652,55 @@ class Main(unittest.TestCase):
         self.assertIn('手札誘発', out)
 
 
+class ReReviewRegressions(unittest.TestCase):
+    def test_turn_player_and_race_attribute_must_match_on_export(self):
+        # turn_player / race / attribute だけが変わった選択も record_line が拒否する
+        base_line = Export().line()
+        s0 = {**H.ask('select_idlecmd', H.END_PHASE), 'turn_player': 0}
+        t2 = {**H.TURN_2, 'turn_player': 1}
+        for label, mutate in (
+            ('turn_player', lambda s: {**s, 'turn_player': 1}),
+            ('race', lambda s: {**s, 'actions': [{**s['actions'][0], 'race': 1}]}),
+            ('attribute', lambda s: {**s, 'actions': [{**s['actions'][0], 'attribute': 2}]}),
+        ):
+            with self.subTest(label):
+                with self.assertRaises(T.Rejected):
+                    T.record_line(base_line, H.FakeSession(mutate(s0), t2), list)
+
+    def test_bad_auto_sets_left_in_hand_and_bool_in_mine_are_input_errors(self):
+        good = Export().line()
+        for label, change in (
+            ('auto_sets null', lambda x: x.update(auto_sets=[None])),
+            ('left_in_hand bad', lambda x: x.update(left_in_hand={'cards': 'bad'})),
+            ('mine bool', lambda x: x['mine'][0].__setitem__(0, False)),
+        ):
+            with self.subTest(label):
+                bad = json.loads(json.dumps(good))
+                change(bad)
+                with self.assertRaises(M.InputError):
+                    T.check_line(bad, 'x')
+
+    def test_selected_hand_copy_plus_deck_copy_reserves_all_three(self):
+        # 手札に A が 2 枚あり、1 枚を選んだ状態で山札から A を 1 枚選ぶ手順では 3 枚すべて取り置く
+        h0, h1, dk = card(A, 'hand', 0), card(A, 'hand', 1), card(A, 'deck', 0)
+        r1 = H.select([h0], [h0, h1], prompt='select_unselect')
+        r2 = H.select([dk], [dk], prompt='select_unselect', selected=[h0])
+        data = H.route([r1, r2], [END], hand=(A, A))
+        data['deck']['main'] = [{'code': c} for c in (A, A, A, B)]
+        need = T.required_cards(data, CARDS)
+        self.assertEqual(need[A], 3)
+
+    def test_output_path_does_not_follow_leaf_symlink(self):
+        with tempfile.TemporaryDirectory() as d:
+            real_out = Path(d) / 'target'
+            out = Path(d) / 'out'
+            resolved = T.output_path(out)
+            self.assertEqual(resolved, Path(d).resolve() / 'out')
+            # 存在確認の直後にシンボリックリンクが作られた場合でも、output_path はリンクを辿らずそのまま拒否する
+            out.symlink_to(real_out)
+            with self.assertRaises(M.InputError):
+                T.output_path(out)
+
+
 if __name__ == '__main__':
     unittest.main()
