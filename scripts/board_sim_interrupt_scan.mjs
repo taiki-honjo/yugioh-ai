@@ -129,14 +129,8 @@ function offered(prompt, code) {
   return out;
 }
 
-/** 場に無いカードと、同じモンスターの X素材は、同名なら区別しない。 */
-const cardKey = ({ code, controller, location, sequence }) => `${controller}:${location}:${location & 12 ? sequence : ''}:${code}`;
-
-function grouped(cards) {
-  const out = new Map();
-  cards.forEach((card, i) => out.set(cardKey(card), [...(out.get(cardKey(card)) ?? []), i]));
-  return [...out.values()];
-}
+/** 候補のカードは位置ごとにすべて区別する（墓地などの同名カードも別個体として扱う）。 */
+const grouped = (cards) => cards.map((_, i) => [i]);
 
 /** cards から min〜max 枚を選ぶ、区別できる組の全部。枚数の少ない順。 */
 function combinations(cards, min, max) {
@@ -240,7 +234,9 @@ function walk(game, code, seen) {
     if (prompt.player === 1) {
       const offer = prompt.id === CHAIN ? offered(prompt, code) : [];
       if (offer.length && seen(at, offer[0])) return { at, stopped: true };
-      if (![-1, 0].some((a) => game.respond(a))) return { at, error: `相手への問い合わせ（MSG ${prompt.id}）を進められません` };
+      let ok = false;
+      try { ok = opponentOptions(prompt)[0].tries.some((a) => game.respond(a)); } catch (e) { return { at, error: e.message }; }
+      if (!ok) return { at, error: `相手への問い合わせ（MSG ${prompt.id}）を進められません` };
     } else if (finished) {
       try { settle(game, prompt); } catch (e) { return { at, error: e.message }; }
     } else if (game.respond(input.route[at])) at += 1;
@@ -289,7 +285,7 @@ function fire({ code, opponent, window }) {
 }
 
 /** 自分の応答を順に入れ、使い切ったら、次の自分の操作待ちかターン終了まで進める。相手の選択の全通りでそこまで進めば ok。
- *  dependent は、受け付けられない応答があったが、相手の選択によっては最後まで進むこと。routes の responses は相手の応答も含む全応答、answers は自分の応答（使い切った後に進めた分も含む）。 */
+ *  一部の分岐で拒否・未完了になっても、最後まで進んだ分岐の routes は残して返す（呼び出し側で目標到達を確かめてから opponent_dependent か決める）。 */
 function check({ opponent, prefix, answers }) {
   let error = null;
   const routes = branches(opponent, (game, answer) => {
@@ -300,7 +296,7 @@ function check({ opponent, prefix, answers }) {
       if (prompt?.player === 1) { answer(prompt); continue; }
       if (i === answers.length) {
         if (!prompt || prompt.id === IDLE) return { responses: game.answers, answers: [...answers, ...own] };
-        settle(game, prompt);
+        try { settle(game, prompt); } catch (e) { error ??= e.message; return null; }
         own.push(game.answers.at(-1));
         continue;
       }
@@ -308,7 +304,8 @@ function check({ opponent, prefix, answers }) {
       i += 1;
     }
   });
-  return error ? { ok: false, error, dependent: routes.some(Boolean), routes: [] } : { ok: true, error: null, dependent: false, routes };
+  const good = routes.filter(Boolean);
+  return error ? { ok: false, error, dependent: good.length > 0, routes: good } : { ok: true, error: null, dependent: false, routes: good };
 }
 
 const run = { windows, fire, check }[input.mode];

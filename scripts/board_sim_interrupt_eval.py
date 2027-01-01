@@ -184,7 +184,7 @@ def parse_scan(data: bytes, mode: str, count: int) -> list[dict]:
                     and all(is_node(v) and isinstance(v.get('outcomes'), list) and all(map(is_node, v['outcomes'])) for v in r['variants']))
         return (isinstance(r.get('ok'), bool) and isinstance(r.get('dependent'), bool) and is_text(r.get('error')) and isinstance(r.get('routes'), list)
                 and all(isinstance(x, dict) and is_answers(x.get('responses')) and is_answers(x.get('answers')) for x in r['routes'])
-                and bool(r['routes']) == r['ok'])
+                and (bool(r['routes']) and not r['dependent'] if r['ok'] else bool(r['routes']) == r['dependent']))
 
     try:
         out = json.loads(data.decode('utf-8'))
@@ -243,13 +243,29 @@ def own_action(response: dict, cards: D.Cards) -> Optional[dict]:
     return plain(action)
 
 
+def response_effects(result: dict, cards: D.Cards) -> dict[int, list[tuple[int, int, int]]]:
+    """応答番号 → その手順で記録された効果（(効果カード, 効果番号, 使用カード)）。"""
+    return {s['responses'][0]: [(cards.canonical(e['code']), e['number'], cards.canonical(e['user'])) for e in s['effects']]
+            for s in result.get('steps', []) if s.get('responses') and s.get('effects')}
+
+
+def trace_actions(result: dict, start: int, cards: D.Cards) -> list[dict]:
+    """応答 start 以降の自分の操作（記録された効果番号も含む）。"""
+    effects = response_effects(result, cards)
+    out = []
+    for r in result['responses'][start:]:
+        if (a := own_action(r, cards)) is not None:
+            out.append({**a, 'effects': effects[r['index']]} if r['index'] in effects else a)
+    return out
+
+
 def verify(share: dict, ctx: S.Context, opponent: dict, node: dict, answers: list, fired: int, actions: Optional[list[dict]] = None) -> dict:
     """node の局面から answers を入れると、その後の相手の選択がどれでも目標に届くことを確かめる。→ 記録する項目。
 
-    actions（元の手順の残りの操作）を渡すと、どの再生でも操作の中身まで同じときだけ、method を original にする。"""
+    actions（元の手順の残りの操作）を渡すと、どの再生でも操作の中身・記録効果まで同じときだけ、method を original にする。"""
     done = scan(share, ctx, 'check', [{'opponent': opponent, 'prefix': node['prefix'], 'answers': answers}])[0]
-    if reason := done.get('failed') or done.get('error'):
-        raise (OpponentDependent if done.get('dependent') else D.RouteError)(reason)
+    if failed := done.get('failed'):
+        raise D.RouteError(failed)
     results: list[dict] = []
     missed: list[Missed] = []
     for route in done['routes']:
@@ -257,10 +273,15 @@ def verify(share: dict, ctx: S.Context, opponent: dict, node: dict, answers: lis
             results.append(replay(share, ctx, route['responses'], opponent))
         except Missed as e:
             missed.append(e)
+    if not done['ok']:
+        if results:
+            raise OpponentDependent(done['error'] or '相手の選択によって手順が通りません')
+        if missed:
+            raise missed[0]
+        raise D.RouteError(done['error'] or '手順が通りません')
     if missed:
         raise OpponentDependent(f'相手の選択 {len(done["routes"])} 通りのうち {len(missed)} 通りで、目標盤面に届きません') if results else missed[0]
-    same = actions is not None and all(
-        [a for r in result['responses'][fired:] if (a := own_action(r, ctx.cards))] == actions for result in results)
+    same = actions is not None and all(trace_actions(result, fired, ctx.cards) == actions for result in results)
     steps = [s for s in results[0]['steps'] if s['responses'][-1] >= fired]
     first = done['routes'][0]
     return {'method': 'search' if actions is None else 'original' if same else 'reused', 'answers': first['answers'], 'responses': first['responses'],
@@ -412,7 +433,10 @@ def prepare(head: dict, data: dict, goal: Optional[tuple], ctx: S.Context) -> Ro
     owner = [r['step'] for r in base['responses']]
     if goal:
         share = {**share, 'goal': goal[0], 'zones': goal[1]}
-    return Route(head, share, base['steps'], owner, [own_action(r, ctx.cards) for r in base['responses']])
+    effects = response_effects(base, ctx.cards)
+    actions = [{**a, 'effects': effects[r['index']]} if a is not None and r['index'] in effects else a
+               for r in base['responses'] for a in (own_action(r, ctx.cards),)]
+    return Route(head, share, base['steps'], owner, actions)
 
 
 def find_windows(route: Route, traps: list[str], settings: Settings) -> dict[str, tuple[int, list[dict], Optional[str]]]:

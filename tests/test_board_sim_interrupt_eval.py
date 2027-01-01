@@ -443,14 +443,14 @@ class ScanTest(Base):
         return E.scan(share, ctx, mode, [{'opponent': {'hand': [ASH]}, 'code': ASH, **c} for c in cases], **({} if mode == 'check' else {'route': list(route)}))
 
     def test_opponent_policy(self):
-        """相手自身のカードは上限まで、場に無い同名は 1 通り、選択肢は全通り、置き場所は最初の空き。"""
+        """相手自身のカードは上限まで、墓地の同名も位置ごとに全通り、選択肢は全通り、置き場所は最初の空き。"""
         def after(prompt, **answers):
             game = json.loads(json.dumps(GAME))
             game['nodes']['r1'] = node(prompt, {k: 'm1' for k in answers.pop('ok')})
             return [v['prefix'][2:] for v in self.scan('fire', {'window': 0}, game=game)[0].get('variants', [])]
         self.assertEqual(after(select(1, (ASH, 1, 64), (ASH, 1, 64, 1), high=5), ok=['[2,0,1]']), [[[2, 0, 1]]])
         self.assertEqual(after(unselect(1, (ASH, 1, 64), (ASH, 1, 64, 1)), ok=['[1,0]']), [[[1, 0]]])
-        self.assertEqual(after(select(1, (OTHER, 0, GRAVE), (OTHER, 0, GRAVE, 1), (GOAL, 0, GRAVE, 2)), ok=['[1,0]', '[1,2]']), [[[1, 0]], [[1, 2]]])
+        self.assertEqual(after(select(1, (OTHER, 0, GRAVE), (OTHER, 0, GRAVE, 1), (GOAL, 0, GRAVE, 2)), ok=['[1,0]', '[1,1]', '[1,2]']), [[[1, 0]], [[1, 1]], [[1, 2]]])
         self.assertEqual(after((bytes([14, 1, 2]) + bytes(8)).hex(), ok=[0, 1]), [[0], [1]])
         self.assertEqual(after((bytes([18, 1, 1]) + struct.pack('<I', 0xffffffe1)).hex(), ok=['[1,4,1]']), [[[1, 4, 1]]])
         self.assertEqual(after((bytes([18, 1, 1]) + struct.pack('<I', 0xffe0ffff)).hex(), ok=['[0,4,0]']), [[[0, 4, 0]]])  # 自分の場に出すトークン
@@ -468,11 +468,31 @@ class ScanTest(Base):
         self.assertIn('応答 1', self.scan('windows', {}, route=(5, 9))[0]['error'])
         game['nodes']['r1'] = node(select(1, (OTHER, 0, MZONE, 0), (GOAL, 0, MZONE, 1)), {'[1,0]': 'm2', '[1,1]': 'dead'})
         half, = self.scan('check', {'prefix': [5, 0], 'answers': [7]}, game=game)
-        self.assertEqual((half['ok'], half['dependent'], half['routes']), (False, True, []))  # 2 つ目の選択でだけ、応答が通らない
+        self.assertEqual((half['ok'], half['dependent'], len(half['routes'])), (False, True, 1))  # 2 つ目の選択でだけ、応答が通らない
+        # 片方が目標未達で、もう片方が拒否される場合は opponent_dependent にしない（Missed）
+        # 逆に片方が目標到達し、もう片方で必須選択（settle 失敗）が残る場合は error でなく opponent_dependent
+        settle_game = json.loads(json.dumps(GAME))
+        settle_game['nodes'].update(r1=node(select(1, (OTHER, 0, MZONE, 0), (GOAL, 0, MZONE, 1)), {'[1,0]': 'ok_end', '[1,1]': 'need_pick'}),
+                                    ok_end=node(idle(A), {7: 'done'}), need_pick=node(select(0, (A, 0, HAND)), {}), done=node(None, {}, [GOAL]))
+        half_settle, = self.scan('check', {'prefix': [5, 0], 'answers': [7]}, game=settle_game)
+        self.assertEqual((half_settle['ok'], half_settle['dependent'], len(half_settle['routes'])), (False, True, 1))
         self.install(GAME)
         bad, good = self.scan('check', {'prefix': [5, 0], 'answers': [5, 8]}, {'prefix': [5, 0], 'answers': [5, 7]})
         self.assertFalse(bad['dependent'])
         self.assertEqual((bad['ok'], good['ok'], good['routes']), (False, True, [{'responses': [5, 0, 5, 7], 'answers': [5, 7]}]))
+
+    def test_mandatory_opponent_selection_after_last_response_keeps_scanning(self):
+        """最終応答の後に相手の必須カード選択を挟んでも、その先の発動窓を拾う。"""
+        game = json.loads(json.dumps(GAME))
+        game['nodes'].update(
+            c1=node(chain(1, ASH), {-1: 'm1'}),
+            m1=node(idle(A), {5: 'opp_pick'}),
+            opp_pick=node(select(1, (ASH, 1, HAND)), {'[1,0]': 'after_pick'}),
+            after_pick=node(chain(1, ASH), {-1: 'done'}),
+            done=node(None, {}, [GOAL]),
+        )
+        got, = self.scan('windows', {}, route=[5, 5], game=game)
+        self.assertEqual((got['error'], [w['at'] for w in got['windows']]), (None, [1, 2]))
 
     def test_branch_limit(self):
         game = json.loads(json.dumps(GAME))
@@ -497,9 +517,10 @@ class ScanTest(Base):
             self.assertEqual(got, [[a] for a in want])
         choices = [[c['code'] for c in v['choices']] for v in result['variants']]
         self.assertEqual((choices[0], choices[3], choices[6]), ([OTHER], [OTHER, GOAL], [OTHER, GOAL, A]))
-        # 場に無い同名は、枚数だけを区別する。相手のカードが混ざっていても、組を落とさない
-        self.assertEqual(self.picks(r1=node(select(1, (A, 0, GRAVE), (A, 0, GRAVE, 1), (ASH, 1, GRAVE), high=2), table([1, 0], [1, 2], [2, 0, 1], [2, 0, 2])))[0],
-                         [[[1, 0]], [[1, 2]], [[2, 0, 1]], [[2, 0, 2]]])
+        # 墓地などの同名カードも候補位置ごとに区別してすべて試す
+        want_gy = [[1, 0], [1, 1], [1, 2], [2, 0, 1], [2, 0, 2], [2, 1, 2]]
+        self.assertEqual(self.picks(r1=node(select(1, (A, 0, GRAVE, 0), (A, 0, GRAVE, 1), (ASH, 1, GRAVE, 0), high=2), table(*want_gy)))[0],
+                         [[a] for a in want_gy])
 
     def test_one_by_one_selection_can_stop_early(self):
         first, second = (OTHER, 0, MZONE, 0), (GOAL, 0, MZONE, 1)
@@ -571,6 +592,13 @@ class WindowTest(unittest.TestCase):
                     self.assertEqual((row['status'], row['proven']), min(chained, passed, key=kinds.index), (outcomes, chained, passed))
                     if outcomes == 2 and passed == kinds[0]:
                         self.assertEqual(row['method'], 'search')  # 片方だけ元の手順のままなら、original にしない
+
+    def test_same_description_different_recorded_effect_is_reused(self):
+        r1 = {'responses': [{'index': 0, 'candidates': {'player': 0}, 'action': {'type': 'activate', 'card': {'code': A, 'description': 0}}}],
+              'steps': [{'responses': [0], 'effects': [{'code': A, 'number': 1, 'user': A}]}]}
+        r2 = {'responses': r1['responses'], 'steps': [{'responses': [0], 'effects': [{'code': A, 'number': 2, 'user': A}]}]}
+        cards = D.Cards(None, LEDGER)
+        self.assertNotEqual(E.trace_actions(r1, 0, cards), E.trace_actions(r2, 0, cards))
 
     def test_trap_cards_fit(self):
         for trap in C.TRAPS.values():
