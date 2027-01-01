@@ -3,12 +3,14 @@
 標準ライブラリだけで動く。対戦エンジンは、問い合わせの列を書いた偽物（FakeSession）に置き換える。"""
 import contextlib
 import copy
+import importlib.util
 import io
 import json
 import os
 from pathlib import Path
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -17,6 +19,7 @@ sys.path.insert(0, str(REPO / 'scripts'))
 import board_sim_reproduce as M  # noqa: E402
 
 A, B, C, X, TRAP = 10000001, 10000100, 10000200, 10000300, 10000400
+OPP = M.OPPONENT_CARD
 CARDS = M.D.Cards(ledger=[(A, 0, 33, 'エー', 1), (A + 1, A, 33, 'エー（別絵）', 1), (B, 0, 33, 'ビー', 1), (C, 0, 33, 'シー', 1),
                           (X, 0, 97, 'エックス', 1), (TRAP, 0, 4, 'トラップ', 1)])
 LOC = {'deck': 1, 'hand': 2, 'mzone': 4, 'szone': 8, 'grave': 16, 'removed': 32, 'extra': 64}
@@ -38,11 +41,23 @@ def reply(prompt, action, response=0, **candidates):
 
 
 def idle(kind, c=None, response=0, actions=()):
-    return reply('idle', {'type': kind, **({'card': c} if c else {})}, response, actions=list(actions))
+    rows = list(actions) or ([{'command': kind, 'card': c, 'response': response}] if c else [])
+    return reply('idle', {'type': kind, **({'card': c} if c else {})}, response, actions=rows)
 
 
 def select(cards, candidates=None, prompt='select_card', **extra):
+    if prompt == 'select_unselect':
+        extra = {'selected': [], 'finishable': False, **extra}
     return reply(prompt, {'type': 'select_cards', 'cards': cards}, cards=candidates or [*cards, card(C, 'deck', 9)], **extra)
+
+
+def finish(cards, selected):
+    return reply('select_unselect', {'type': 'finish_selection'}, -1, cards=cards, selected=selected, finishable=True)
+
+
+def yes_no(kind, description, c=None, player=0):
+    extra = {'description': description, **({'card': c} if c else {})}
+    return reply('effect_yes_no' if c else 'yes_no', {'type': kind, **extra}, player=player, **extra)
 
 
 def chain_pass(*cards):
@@ -50,8 +65,8 @@ def chain_pass(*cards):
 
 
 def place(zone, count=5):
-    where = {'controller': 0, 'location': 'mzone', 'sequence': zone, 'zone': zone}
-    return reply('place', {'type': 'select_place', 'places': [where]}, places=[where] * count)
+    zones = [{'controller': 0, 'location': 'mzone', 'sequence': z, 'zone': z} for z in range(7)]
+    return reply('place', {'type': 'select_place', 'places': [zones[zone]]}, places=zones[:count] if count > 1 else [zones[zone]])
 
 
 END = idle('end_turn')
@@ -77,9 +92,9 @@ def route(*steps, final=None, goal=(), boards=None, hand=(A,)):
 
 # --- エンジン側の部品 ---
 
-def opt(act='None', spec='', code=0, effect=-1, place=0, finish=False, position=0, phase='None', number=0, race=0):
+def opt(act='None', spec='', code=0, effect=-1, place=0, finish=False, position=0, phase='None', number=0, race=0, attribute=0):
     return dict(act=act, spec=spec, code=code, effect=effect, place=place, finish=finish, position=position, phase=phase, number=number,
-                race=race)
+                race=race, attribute=attribute)
 
 
 CANCEL, FINISH, END_PHASE = opt('Cancel'), opt(finish=True), opt(phase='End')
@@ -115,6 +130,7 @@ class FakeSession:
 class Case(unittest.TestCase):
     def play(self, data, *prompts, **kw):
         session = FakeSession(*prompts, **kw)
+        data = M.load_route(json.dumps(data))  # テストの手順も、本物と同じ検査を通る形にする
         result = M.reproduce(data, session, CARDS, [], M.make_config(1))
         json.dumps(result)
         M.to_text(data, result, CARDS)
@@ -179,22 +195,22 @@ class Matching(Case):
 
     def test_yes_no_option_and_declarations(self):
         effect = A << 4 | 2
-        data = route([reply('yes_no', {'type': 'no', 'description': effect}), reply('effect_yes_no', {'type': 'yes', 'description': 221, 'card': card(A, 'hand')}),
+        data = route([yes_no('no', effect), yes_no('yes', 221, card(A, 'hand')),
                       reply('option', {'type': 'select_option', 'index': 0, 'value': effect}, values=[effect, effect + 1]),
                       reply('announce_number', {'type': 'announce_number', 'index': 0, 'value': 4}, values=[4, 8]),
-                      reply('announce_race', {'type': 'announce_race', 'value': 2}, choices=3),
-                      reply('announce_attribute', {'type': 'announce_attribute', 'value': 16}, choices=0b10010),
+                      reply('announce_race', {'type': 'announce_race', 'value': 2}, choices=3, count=1),
+                      reply('announce_attribute', {'type': 'announce_attribute', 'value': 16}, choices=0b10010, count=1),
                       reply('announce_card', {'type': 'announce_card', 'value': B})])
         result, chosen = self.play(
             data, ask('select_yesno', opt('Activate', '', A, 10012), CANCEL), ask('select_effectyn', opt('Activate', 'h1', A, 221), CANCEL),
             ask('select_option', opt('Activate', '', A, 10013), opt('Activate', '', A, 10012)), ask('announce_number', opt(number=8), opt(number=4)),
-            ask('announce_race', opt(race=1), opt(race=2)), ask('announce_attrib', opt(), opt()), ask('announce_card', opt(code=A), opt(code=B)),
+            ask('announce_race', opt(race=1), opt(race=2)), ask('announce_attrib', opt(attribute=2), opt(attribute=16)), ask('announce_card', opt(code=A), opt(code=B)),
             ask('select_idlecmd', END_PHASE))
         self.assertDone(result)
         self.assertEqual(chosen, [1, 0, 1, 1, 1, 1, 1])
 
     def test_overlay_material(self):
-        data = route([select([card(B, 'mzone', 0, overlay=True, overlay_sequence=1)], [1, 2])])
+        data = route([select([card(B, 'mzone', 0, overlay=True, overlay_sequence=1)])])
         on = [(X, 'mzone', 0, 1, [A, B])]
         result, chosen = self.play(data, ask('select_card', opt(spec='m1', code=X), opt(spec='m1a'), opt(spec='m1b'), cards=on),
                                    ask('select_idlecmd', END_PHASE))
@@ -205,14 +221,15 @@ class Matching(Case):
 class Counts(Case):
     """問い合わせの回数の差。"""
 
-    def test_batch_is_split_and_the_last_is_automatic(self):
+    def test_batch_is_split(self):
+        """こちらのエンジンは、残りの候補が一つになっても尋ねる（本物で確認済み）。"""
         picks = [card(B, 'deck', 0), card(C, 'deck', 1)]
         data = route([select(picks, picks)], [END])
-        result, chosen = self.play(data, ask('select_card', opt(spec='2', code=C), opt(spec='1', code=B), multi=0),
+        result, chosen = self.play(data, ask('select_card', opt(spec='2', code=C), opt(spec='1', code=B), multi=0), ask('select_card', opt(spec='2', code=C), multi=1),
                                    ask('select_idlecmd', opt('Set', 'h1', A), END_PHASE), TURN_2)
         self.assertDone(result)
-        self.assertEqual(chosen, [1, 1])
-        self.assertIn('シー', result['responses'][0]['notes'][0])
+        self.assertEqual(chosen, [1, 0, 1])
+        self.assertEqual(result['responses'][0]['decisions'], [0, 1])
 
     def test_batch_then_finish_even_if_next_card_is_legal(self):
         """1 枚で終える選択の後、次の選択のカードが候補に残っていても、選び足さずに終える。"""
@@ -225,22 +242,21 @@ class Counts(Case):
         self.assertEqual([d['how'] for d in result['decisions']], ['matched', 'finish', 'matched'])
 
     def test_one_by_one_answers_fill_one_multi_select(self):
-        b, c = card(B, 'mzone', 0), card(C, 'mzone', 1)
-        data = route([select([b], [b, c, 1], 'select_unselect', selected=[]), select([c], [c, 1], 'select_unselect', selected=[b]),
-                      reply('select_unselect', {'type': 'finish_selection'}, -1, cards=[1], selected=[b, c])])
-        on = [(B, 'mzone', 0), (C, 'mzone', 1)]
-        options = [opt(spec='m1', code=B), opt(spec='m2', code=C)]
-        for again in (ask('select_card', options[1], opt(spec='h1', code=A), multi=1, cards=on),
-                      ask('select_unselect_card', options[1], opt(spec='h1', code=A), FINISH, cards=on)):
-            result, chosen = self.play(data, ask(again['message'], *options, multi=0, cards=on), again, ask('select_idlecmd', END_PHASE))
+        b, c, rest = card(B, 'mzone', 0), card(C, 'mzone', 1), card(A, 'hand')
+        data = route([select([b], [b, c, rest], 'select_unselect'), select([c], [c, rest], 'select_unselect', selected=[b]), finish([rest], [b, c])])
+        on = [(B, 'mzone', 0), (C, 'mzone', 1), (A, 'hand', 0)]
+        options = [opt(spec='m1', code=B), opt(spec='m2', code=C), opt(spec='h1', code=A)]
+        for message, first, again in (('select_card', dict(multi=0), ask('select_card', *options[1:], multi=1, cards=on)),
+                                      ('select_unselect_card', {}, ask('select_unselect_card', *options[1:], FINISH, cards=on))):
+            result, chosen = self.play(data, ask(message, *options, cards=on, **first), again, ask('select_idlecmd', END_PHASE))
             self.assertDone(result)
             self.assertEqual(chosen, [0, 0])
             self.assertEqual(result['responses'][2]['result'], 'skipped')
 
     def test_unselect_finishes_when_the_site_does(self):
         b = card(B, 'mzone', 0)
-        data = route([select([b], [b, 1], 'select_unselect', selected=[]), select([card(C, 'deck')])])
-        on = [(B, 'mzone', 0)]
+        data = route([select([b], [b, card(A, 'hand')], 'select_unselect'), select([card(C, 'deck')])])
+        on = [(B, 'mzone', 0), (A, 'hand', 0)]
         result, chosen = self.play(data, ask('select_unselect_card', opt(spec='h1', code=A), opt(spec='m1', code=B), cards=on),
                                    ask('select_unselect_card', opt(spec='h1', code=A), FINISH, cards=on), ask('select_card', opt(spec='1', code=C), opt(spec='2', code=B)),
                                    ask('select_idlecmd', END_PHASE))
@@ -289,6 +305,7 @@ class Counts(Case):
         self.assertDone(result)
         self.assertEqual(chosen, [0, 1, 1])
         # 手本の形式: hist は両席の番号、mine は 1 ターン目の自分の手
+        self.assertEqual(result['record_blockers'], [])
         self.assertEqual(result['record']['hist'], [0, 1, 1])
         self.assertEqual(result['record']['mine'], [[0, ['Summon', A, 'None', 'h', -1, 0, False, 0]], [1, ['None', 0, 'End', '', -1, 0, False, 0]]])
 
@@ -326,7 +343,7 @@ class Results(Case):
 
     def test_second_pick_missing(self):
         data = route([select([card(B, 'deck'), card(TRAP, 'deck', 1)])])
-        result, _ = self.play(data, ask('select_card', opt(spec='1', code=B), opt(spec='3', code=C), multi=0), ask('select_card', opt(spec='3', code=C), opt(spec='4', code=A), multi=1))
+        result, _ = self.play(data, ask('select_card', opt(spec='1', code=B), opt(spec='3', code=C), multi=0), ask('select_card', opt(spec='3', code=C), multi=1))
         self.assertEqual((result['status'], result['failure']['response']), ('diverged', 0))
         self.assertIn('途中', result['failure']['reason'])
 
@@ -358,6 +375,261 @@ class Results(Case):
         self.assertEqual(result['status'], 'diverged')
 
 
+class ReviewRegressions(Case):
+    """独立レビュー（2027-01-01）の指摘。番号は指摘の番号。"""
+
+    def stopped(self, data, *prompts, reason='', response=0, **kw):
+        result, chosen = self.play(data, *prompts, **kw)
+        self.assertEqual((result['status'], result['failure']['response']), ('diverged', response))
+        self.assertIn(reason, result['failure']['reason'])
+        self.assertFalse(M.passed(result))
+        self.assertIsNone(result['record'])
+        return result, chosen
+
+    # 1. 未回答の問い合わせ
+    def test_unanswered_prompt_is_not_complete(self):
+        data = route([idle('activate', card(A, 'hand', 0, description=A << 4))])
+        start = ask('select_idlecmd', opt('Activate', 'h1', A, 10010), END_PHASE)
+        for left in (ask('select_yesno', opt('Activate', '', A, 10011), CANCEL), ask('select_effectyn', opt('Activate', 'h1', A, 221), CANCEL),
+                     ask('select_card', opt(spec='1', code=B), opt(spec='2', code=C), multi=0), ask('select_place', opt(place=1), opt(place=2)),
+                     ask('select_position', opt(code=A, position=1), opt(code=A, position=4)), ask('select_option', opt('Activate', '', A, 10010), opt('Activate', '', A, 10011)),
+                     ask('announce_number', opt(number=1), opt(number=2)), ask('select_unselect_card', opt(spec='1', code=B), FINISH)):
+            with self.subTest(left['message']):
+                result, _ = self.stopped(data, start, left, reason='未回答', response=None)
+                self.assertEqual(result['responses'][0]['result'], 'matched')
+        for message in ('select_idlecmd', 'select_battlecmd'):
+            self.assertDone(self.play(data, start, ask(message, END_PHASE))[0])
+
+    def test_chain_in_progress_is_not_complete(self):
+        data = route([idle('activate', card(A, 'hand', 0, description=A << 4))])
+        result, chosen = self.play(data, ask('select_idlecmd', opt('Activate', 'h1', A, 10010), END_PHASE), ask('select_chain', opt('Activate', 'h1', A, 10011), CANCEL, chain=1),
+                                   ask('select_idlecmd', END_PHASE))
+        self.assertDone(result)
+        self.assertEqual(chosen, [0, 1])
+
+    # 2. 複数枚の選択の持ち越し
+    def test_leftover_pick_is_not_carried_over(self):
+        picks = [card(B, 'deck', 0), card(C, 'deck', 1)]
+        data = route([select(picks)])
+        options = opt(spec='1', code=B), opt(spec='2', code=C), opt(spec='3', code=TRAP)
+        first, done = ask('select_card', *options, multi=0), ask('select_idlecmd', END_PHASE)
+        for after in (ask('select_card', *options[1:], multi=0),                         # 枚数が戻った
+                      ask('select_card', *options[1:]),                                  # 途中の情報が無い
+                      {**ask('select_card', *options[1:], multi=1), 'multi_select': (1, 2, 2)},  # 最小・最大が違う
+                      ask('select_card', *options, multi=1),                             # 選んだカードがまだ候補にある
+                      ask('select_card', *options[1:], opt(spec='4', code=A), multi=1),  # 候補が増えた
+                      ask('select_card', *options[1:], multi=2), ask('select_tribute', *options[1:], multi=1),
+                      ask('select_card', *options[1:], multi=1, to_play=1), done):
+            with self.subTest(after):
+                result, chosen = self.stopped(data, first, after, done, reason='シー')
+                self.assertEqual((chosen, result['responses'][0]['result']), ([0], 'failed'))
+
+    def test_leftover_pick_does_not_replace_the_next_answer(self):
+        """レビューの再現例: [B, C] の途中で次の選択に移り、そこで C を選ぶと、2 番目の応答を省いて成功していた。"""
+        options = opt(spec='1', code=B), opt(spec='2', code=C), opt(spec='3', code=TRAP)
+        data = route([select([card(B, 'deck'), card(C, 'deck', 1)]), select([card(C, 'deck', 1)], [card(C, 'deck', 1)])])
+        self.stopped(data, ask('select_card', *options, multi=0), ask('select_card', *options[1:], multi=0), ask('select_idlecmd', END_PHASE))
+
+    def test_leftover_pick_when_the_turn_ends(self):
+        data = route([select([card(B, 'deck'), card(C, 'deck', 1)])], [END])
+        self.stopped(data, ask('select_card', opt(spec='1', code=B), opt(spec='2', code=C), multi=0), TURN_2, reason='シー')
+
+    def test_batch_is_not_carried_through_select_unselect(self):
+        """1 枚ずつの問い合わせは、同じ選択の続きかを確かめられない。"""
+        data = route([select([card(B, 'deck'), card(C, 'deck', 1)])])
+        self.stopped(data, ask('select_unselect_card', opt(spec='1', code=B), opt(spec='2', code=C)), ask('select_unselect_card', opt(spec='2', code=C), opt(spec='3', code=A)))
+
+    def test_finish_is_not_used_for_another_selection(self):
+        b = card(B, 'deck')
+        data = route([select([b], [b, card(A, 'deck', 2)], 'select_unselect')])
+        again = ask('select_unselect_card', opt(spec='1', code=B), opt(spec='3', code=A), FINISH)  # 選んだ B がまた候補にある
+        self.stopped(data, ask('select_unselect_card', opt(spec='1', code=B), opt(spec='3', code=A)), again, reason='未回答', response=None)
+
+    def sums(self, picks, values, total):
+        codes, on = [A, B, C], [(A, 'mzone', 0), (B, 'mzone', 1), (C, 'mzone', 2)]
+        cards = [card(codes[i], 'mzone', i, sum=v) for i, v in enumerate(values)]
+        data = route([select([cards[i] for i in picks], cards, 'select_sum', mandatory=[], sum=total)])
+        def prompt(count, *shown):
+            return ask('select_sum', *[opt(spec=f'm{i + 1}', code=codes[i]) for i in shown], multi=count, cards=on)
+        return data, prompt
+
+    def test_sum_follows_the_engine_order(self):
+        """合計の選択では候補の順に選ばないと、前のカードを選べなくなる。サイトの応答が [C, A] でも A から選ぶ。"""
+        data, prompt = self.sums([2, 0], [3, 3, 3], 6)
+        result, chosen = self.play(data, prompt(0, 0, 1), prompt(1, 1, 2), ask('select_idlecmd', END_PHASE))
+        self.assertDone(result)
+        self.assertEqual(chosen, [0, 1])
+
+    def test_sum_automatic_prefix(self):
+        """どの組み合わせにも要るカードは、最初に尋ねる前に自動で選ばれ、選んだ枚数が 1 から始まる。"""
+        data, prompt = self.sums([0, 2], [4, 2, 2], 6)
+        result, chosen = self.play(data, prompt(1, 1, 2), ask('select_idlecmd', END_PHASE))
+        self.assertDone(result)
+        self.assertEqual(chosen, [1])
+        self.assertIn('エー', result['responses'][0]['notes'][0])
+        self.stopped(data, prompt(0, 0, 2), ask('select_idlecmd', END_PHASE), reason='シー')  # 途中で終わった
+
+    def test_sum_is_skipped_only_with_a_single_combination(self):
+        done = ask('select_idlecmd', END_PHASE)
+        self.assertDone(self.play(self.sums([0, 1], [3, 3, 1], 6)[0], done)[0])
+        self.stopped(self.sums([0, 1], [3, 3, 3], 6)[0], done)
+
+    # 3. 確認・特殊召喚・属性
+    def test_effect_question_needs_the_same_card_and_description(self):
+        for kind in ('yes', 'no'):
+            for site, spec, code, effect, reason in ((card(B, 'hand', 1), 'h1', A, 221, 'カード'), (card(A, 'hand'), 'h1', A, 10011, '説明番号')):
+                with self.subTest((kind, effect)):
+                    self.stopped(route([yes_no(kind, 221, site)]), ask('select_effectyn', opt('Activate', spec, code, effect), CANCEL), reason=reason)
+        self.stopped(route([yes_no('no', A << 4 | 1)]), ask('select_yesno', opt('Activate', '', A, 10012), CANCEL), reason='説明番号')
+
+    def test_answers_belong_to_their_player(self):
+        data = route([yes_no('yes', A << 4 | 1, player=1)])
+        mine = ask('select_yesno', opt('Activate', '', A, 10011), CANCEL)
+        self.stopped(data, mine, reason='答える側')
+        result, chosen = self.play(data, {**mine, 'to_play': 1}, ask('select_idlecmd', END_PHASE))
+        self.assertDone(result)
+        self.assertEqual((chosen, result['decisions'][0]['how']), ([0], 'matched'))
+        for r, prompt in ((reply('option', {'type': 'select_option', 'index': 0, 'value': 5}, values=[5, 6], player=1), ask('select_option', opt('Activate', '', 0, 5), opt('Activate', '', 0, 6))),
+                          (reply('announce_number', {'type': 'announce_number', 'index': 0, 'value': 5}, values=[5, 6], player=1), ask('announce_number', opt(number=5), opt(number=6)))):
+            self.stopped(route([r]), prompt, reason='答える側')
+
+    def test_opponent_selects_several_cards(self):
+        picks = [{**card(OPP, 'hand', i), 'controller': 1} for i in (1, 2)]
+        everything = [{**card(OPP, 'hand', i), 'controller': 1} for i in range(3)]
+        response = select(picks, everything)
+        response['candidates']['player'] = 1
+        options = [opt(spec=f'h{i}', code=OPP) for i in (1, 2, 3)]
+        result, chosen = self.play(route([response]), ask('select_card', *options, multi=0, to_play=1), ask('select_card', options[0], options[2], multi=1, to_play=1),
+                                   ask('select_idlecmd', END_PHASE))
+        self.assertDone(result)
+        self.assertEqual(chosen, [1, 1])
+
+    def test_summon_procedures_need_the_same_count(self):
+        want = card(A, 'hand', 0)
+        def data(chosen, count):
+            return route([idle('special_summon', want, chosen, [{'command': 'special_summon', 'card': want, 'response': i << 16 | 1} for i in range(count)])])
+        twin, done = opt('SpSummon', 'h1', A), ask('select_idlecmd', END_PHASE)
+        self.stopped(data(1, 1), ask('select_idlecmd', twin, twin, END_PHASE), reason='サイトは 1 通り、こちらは 2 通り')
+        self.stopped(data(1, 2), ask('select_idlecmd', twin, END_PHASE), reason='サイトは 2 通り、こちらは 1 通り')
+        for order in (0, 1):  # 先頭を使うときも仮定として残す
+            result, chosen = self.play(data(order << 16 | 1, 2), ask('select_idlecmd', twin, twin, END_PHASE), done)
+            self.assertEqual((chosen, [a['index'] for a in result['assumptions']]), ([order], [0]))
+            self.assertIn(f'{order + 1} 番目', result['assumptions'][0]['text'])
+        self.assertEqual(self.play(data(1, 1), ask('select_idlecmd', twin, END_PHASE), done)[0]['assumptions'], [])
+
+    def test_attribute_uses_the_engine_value(self):
+        data = route([reply('announce_attribute', {'type': 'announce_attribute', 'value': 16}, choices=0b110000, count=1)])
+        result, chosen = self.play(data, ask('announce_attrib', opt(attribute=32), opt(attribute=16)), ask('select_idlecmd', END_PHASE))
+        self.assertDone(result)
+        self.assertEqual(chosen, [1])
+        self.stopped(data, ask('announce_attrib', opt(attribute=1), opt(attribute=2)))
+        self.stopped(data, ask('announce_attrib', opt(), opt()), reason='属性の値')
+
+    def test_engine_session_reads_the_attribute(self):
+        session = M.EngineSession.__new__(M.EngineSession)
+        session.native = mock.Mock()
+        session.native.benchmark_snapshot.return_value = {'message': 'announce_attrib', 'actions': [{'index': 0}, {'index': 1}, {'index': 2}]}
+        session.obs = {'actions_': [[[0] * 11 + [n] for n in (1, 6, 0)]]}
+        self.assertEqual([a['attribute'] for a in session.snapshot()['actions']], [1, 32, 0])
+
+    # 4. 不明な枠と X 素材
+    def test_known_copy_is_matched_by_place_first(self):
+        unknown = card(0, 'hand', 1)
+        done = ask('select_idlecmd', END_PHASE)
+        data = route([select([unknown], [card(A, 'hand', 0), unknown])])
+        result, chosen = self.play(data, ask('select_card', opt(spec='h1', code=A), opt(spec='h2', code=A), cards=[(A, 'hand', 0), (A, 'hand', 1)]), done)
+        self.assertDone(result)
+        self.assertEqual((chosen, len(result['assumptions'])), ([1], 1))
+        # 列がずれた既知のカードも、残りを不明な枠に回す前に対応させる
+        result, chosen = self.play(data, ask('select_card', opt(spec='h3', code=A), opt(spec='h2', code=TRAP), cards=[(TRAP, 'hand', 1), (A, 'hand', 2)]), done)
+        self.assertEqual(chosen, [1])
+
+    def test_known_copy_elsewhere_or_already_taken_is_ignored(self):
+        unknown = card(0, 'hand', 1)
+        done = ask('select_idlecmd', END_PHASE)
+        data = route([select([unknown], [card(A, 'grave', 0), unknown])])
+        cards = [(A, 'hand', 1), (A, 'grave', 0)]
+        self.assertEqual(self.play(data, ask('select_card', opt(spec='g1', code=A), opt(spec='h2', code=A), cards=cards), done)[1], [1])
+        cards = [(A, 'hand', 0), (A, 'hand', 1), (TRAP, 'hand', 2)]
+        options = [opt(spec=f'h{i + 1}', code=c[0]) for i, c in enumerate(cards)]
+        data = route([select([card(A, 'hand', 0), unknown], [card(A, 'hand', 0), unknown, card(0, 'hand', 2)])])
+        result, chosen = self.play(data, ask('select_card', *options, multi=0, cards=cards), ask('select_card', *options[1:], multi=1, cards=cards), done)
+        self.assertDone(result)
+        self.assertEqual(chosen, [0, 0])
+
+    def test_overlay_material_number_is_required(self):
+        on = [(X, 'mzone', 0, 1, [A, A])]
+        options = [opt(spec='m1a'), opt(spec='m1b')]
+        def data(number):
+            return route([select([card(A, 'mzone', 0, overlay=True, overlay_sequence=number)])])
+        self.assertEqual(self.play(data(1), ask('select_card', *options, cards=on), ask('select_idlecmd', END_PHASE))[1], [1])
+        self.stopped(data(2), ask('select_card', *options, cards=on))
+
+    # 5. 省略
+    def test_sorting_is_skipped_only_in_the_default_order(self):
+        cards, done = [card(B, 'deck', 0), card(C, 'deck', 1)], ask('select_idlecmd', END_PHASE)
+        def data(**action):
+            return route([reply('sort', action, cards=cards)])
+        for action in (dict(type='sort_default'), dict(type='sort_cards', order=[0, 1], cards=cards)):
+            self.assertEqual(self.play(data(**action), done)[0]['responses'][0]['result'], 'skipped')
+        self.stopped(route([reply('sort', dict(type='sort_cards', order=[1, 0], cards=cards), cards=cards)], [END]), TURN_2, reason='並べ替え')
+        self.stopped(data(type='sort_cards', order=[1, 0], cards=cards), done, reason='並べ替え')
+
+    def test_unselect_is_never_skipped(self):
+        b, c = card(B, 'mzone', 0), card(C, 'mzone', 1)
+        data = route([reply('select_unselect', {'type': 'unselect_cards', 'cards': [b]}, cards=[c], selected=[b], finishable=False)])
+        self.stopped(data, ask('select_idlecmd', END_PHASE), reason='外す操作')
+        self.stopped(data, ask('select_unselect_card', opt(spec='m2', code=C), opt(spec='h1', code=A), cards=[(C, 'mzone', 1), (A, 'hand', 0)]), reason='外す操作')
+
+    def test_other_unconfirmed_answers_are_not_skipped(self):
+        b, c, done = card(B, 'mzone', 0), card(C, 'mzone', 1), ask('select_idlecmd', END_PHASE)
+        for r in (select([b, c], [b, c]), finish([b], [c]), select([b], [b], 'select_unselect', selected=[c], finishable=True),
+                  reply('select_card', {'type': 'cancel_selection'}, -1, cards=[b]), reply('select_card', {'type': 'select_cards', 'cards': []}, cards=[])):
+            with self.subTest(r):
+                self.stopped(route([r]), done)
+
+    def test_counters_are_skipped_only_when_forced(self):
+        def data(counts, *have):
+            cards = [card(c, 'mzone', i, counter=n) for i, (c, n) in enumerate(zip((A, B), have))]
+            return route([reply('counter', {'type': 'remove_counters', 'counter': 1, 'cards': cards, 'counts': counts}, cards=cards, counter=1, count=sum(counts))])
+        done = ask('select_idlecmd', END_PHASE)
+        for forced in (data([2], 3), data([1, 2], 1, 2)):
+            self.assertDone(self.play(forced, done)[0])
+        self.stopped(data([0, 1], 1, 1), done, reason='カウンター')
+
+    def test_selection_prefers_the_same_candidates(self):
+        """自動で決まった 1 枚だけの選択が、次の選択の候補にも偶然あるとき。"""
+        b, c = card(B, 'deck'), card(C, 'deck', 1)
+        data = route([select([b], [b]), select([c], [b, c])])
+        result, chosen = self.play(data, ask('select_card', opt(spec='1', code=B), opt(spec='2', code=C), multi=0), ask('select_idlecmd', END_PHASE))
+        self.assertDone(result)
+        self.assertEqual((chosen, result['responses'][0]['result']), ([1], 'skipped'))
+
+    # 7. record
+    def test_record_follows_success_and_replay_rules(self):
+        path = REPO / 'scripts/verify/replay.py'
+        spec = importlib.util.spec_from_file_location('board_sim_replay_rules', path)
+        replay = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(replay)
+        start = ask('select_idlecmd', opt('Set', 'h1', A), END_PHASE)
+        result, _ = self.play(route([END]), start, TURN_2)
+        self.assertEqual((replay.kind_of(result['record']), len(replay.own_steps(result['record']))), ('hist', 1))
+        def blocked(reason, *prompts, goal=(), errors=0, data=None):
+            with mock.patch.object(FakeSession, 'lua_errors', return_value=errors):
+                result, _ = self.play(data or route([END], goal=goal), *prompts)
+            self.assertIsNone(result['record'])
+            self.assertIn(reason, '、'.join(result['record_blockers']))
+            return result
+        blocked('目標盤面', start, TURN_2, goal=[(B, None)])
+        blocked('エラーが 2 件', start, TURN_2, errors=2)
+        blocked('3 ターン目', start, {**TURN_2, 'turn_count': 3})
+        blocked('自分の手が無い', TURN_2)
+        blocked('1 ターン目', ask('select_idlecmd', opt('Summon', 'h1', A), END_PHASE), ask('select_idlecmd', END_PHASE), data=route([idle('summon', card(A, 'hand'))]))
+        # 盤面の差は record を止めないが、結果に残る
+        result, _ = self.play(route([END], final=side()), start, TURN_2)
+        self.assertEqual((result['final_board_match'], bool(result['record'])), (False, True))
+
+
 class Input(unittest.TestCase):
     def test_load_route(self):
         data = route([END])
@@ -372,6 +644,61 @@ class Input(unittest.TestCase):
         for text in ('', '[]', '[' * 100000):
             with self.assertRaises(M.InputError):
                 M.load_route(text)
+
+    def test_every_broken_field_is_an_input_error(self):
+        b = card(B, 'deck', description=B << 4)
+        x = card(A, 'mzone', 0, overlay=True, overlay_sequence=0)
+        data = route([idle('activate', card(A, 'hand', 0, description=A << 4)), chain_pass(b), select([b]), place(2), yes_no('yes', 221, b),
+                      reply('position', {'type': 'select_position', 'code': A, 'position': 4}, choices=5),
+                      reply('option', {'type': 'select_option', 'index': 0, 'value': 5}, values=[5, 6]),
+                      select([{**x, 'sum': 1}], [{**x, 'sum': 1}], 'select_sum', mandatory=[], sum=1), finish([b], [x]),
+                      reply('announce_race', {'type': 'announce_race', 'value': 2}, choices=3, count=1),
+                      reply('sort', {'type': 'sort_cards', 'order': [0], 'cards': [b]}, cards=[b]),
+                      reply('counter', {'type': 'remove_counters', 'cards': [x], 'counts': [1]}, cards=[{**x, 'counter': 1}], count=1)], [END],
+                     final=side(field=[(A, 0, 1)], hand=[0]), goal=[(A, 0)])
+        M.load_route(json.dumps(data))
+
+        def paths(value, path=()):
+            for k, v in value.items() if isinstance(value, dict) else enumerate(value) if isinstance(value, list) else ():
+                yield (*path, k)
+                yield from paths(v, (*path, k))
+        # レビューの 4 例と、手順の JSON のすべての値を、ほかの型に替えたもの。例外は InputError だけで、通ったものは再現の入口まで動く
+        data = json.loads(json.dumps(data))  # 同じ辞書を共有しない
+        for path in list(paths(data)):
+            for value in (None, [], {}, 'x', -1, 0, 1.5, True, 2**40):
+                bad = copy.deepcopy(data)
+                holder = bad
+                for k in path[:-1]:
+                    holder = holder[k]
+                holder[path[-1]] = value
+                try:
+                    loaded = M.load_route(json.dumps(bad))
+                except M.InputError:
+                    continue
+                with self.subTest((path, value)):
+                    M.build_fixture(loaded)
+                    for prompt in (TURN_2, ask('select_idlecmd', opt('Activate', 'h1', A, 10010), END_PHASE)):
+                        M.to_text(loaded, M.reproduce(loaded, FakeSession(prompt, TURN_2), CARDS, [], M.make_config(1)), CARDS)
+                    if path[-1] in ('code', 'step', 'responses', 'self', 'board', 'action', 'candidates', 'type', 'prompt', 'location', 'steps'):
+                        self.assertEqual((path[-1], value), ('code', 0))  # 番号 0（不明なカード）だけは、盤面と候補で正しい値
+
+    def test_review_examples_and_references(self):
+        def change(path, value):
+            bad = json.loads(json.dumps(route([idle('summon', card(A, 'hand')), place(2)], [END])))
+            *head, last = path
+            holder = bad
+            for k in head:
+                holder = holder[k]
+            holder[last] = value
+            return bad
+        first = ('route', 'responses', 0)
+        for path, value in (((*first, 'action', 'card', 'code'), []), (('route', 'final_board', 'self'), None), (('route', 'responses'), {}), ((*first, 'step'), 0),
+                            ((*first, 'step'), 2), ((*first, 'index'), True), (('route', 'responses'), []), (('route', 'steps', 0, 'responses'), [0]),
+                            (('route', 'steps', 0, 'responses'), [1, 0]), ((*first, 'action', 'card', 'code'), B), ((*first, 'response'), 7), ((*first, 'action', 'type'), 'pass'),
+                            ((*first, 'candidates', 'player'), 2), (('route', 'responses', 1, 'action', 'places', 0, 'sequence'), 6), (('route', 'steps', 0, 'title'), '\ud800'),
+                            (('deck', 'main'), [{'code': A}] * 61), (('goal', 'field'), [{'code': A, 'zone': 1}, {'code': B}])):
+            with self.subTest((path, value)), self.assertRaises(M.InputError):
+                M.load_route(json.dumps(change(path, value)))
 
     def test_fixture_keeps_route_cards_off_the_top(self):
         rows = M.build_fixture(route([select([card(B, 'deck')])], goal=[(C, None)]))
@@ -388,18 +715,60 @@ class Process(unittest.TestCase):
     def test_isolated_result_and_noise(self):
         def work(send):
             os.write(1, b'')
-            send({'decision': {'text': '手'}, 'log': {'index': 0}})
+            send({'decision': {'text': '手'}, 'log': [{'index': 0}]})
             return {'status': 'complete'}
         self.assertEqual(M.collect(M.run_isolated(work)), {'status': 'complete'})
 
-    def test_crash_keeps_the_log(self):
-        def work(send):
-            send({'decision': {'text': '最後の手'}, 'log': {'index': 3}})
-            os._exit(9)
-        result = M.collect(M.run_isolated(work))
-        self.assertEqual((result['status'], result['failure']['response'], len(result['decisions'])), ('engine_error', 3, 1))
+    def test_crash_keeps_everything_so_far(self):
+        """省略した応答と途中の盤面の比較も残り、実行中だった手は実行済みにならない。"""
+        class Crash(FakeSession):
+            def step(self, index):
+                if len(self.chosen) == 1:
+                    os._exit(9)
+                return super().step(index)
+        data = route([idle('summon', card(A, 'hand')), place(2, count=1)], [idle('summon', card(B, 'hand')), END], boards=[side(hand=[B]), side()])
+        prompts = ask('select_idlecmd', opt('Summon', 'h1', A), END_PHASE), ask('select_idlecmd', opt('Summon', 'h1', B), END_PHASE, cards=[(B, 'hand', 0)])
+        result = M.collect(M.run_isolated(lambda send: M.reproduce(data, Crash(*prompts), CARDS, [], M.make_config(1), send)))
+        self.assertEqual((result['status'], result['failure']['response'], result['record']), ('engine_error', 2, None))
+        self.assertEqual([r['result'] for r in result['responses']], ['matched', 'skipped', 'attempted', 'pending'])
+        self.assertEqual([d['executed'] for d in result['decisions']], [True, False])
+        self.assertEqual([(c['after_step'], c['match']) for c in result['step_boards']], [(0, True), (1, True)])
         self.assertIn('終了コード 9', result['failure']['reason'])
-        self.assertIn('最後の手', result['failure']['reason'])
+        self.assertIn('ビー（手札1）（実行中）', result['failure']['reason'])
+        text = M.to_text(data, result, CARDS)
+        for part in ('？  2. 操作2', '盤面一致', '★再現できませんでした'):
+            self.assertIn(part, text)
+        self.assertNoChild()
+
+    def test_assumptions_survive_a_crash(self):
+        class Crash(FakeSession):
+            def step(self, index):
+                os._exit(9)
+        data = route([select([card(0, 'hand')], [card(0, 'hand'), card(B, 'deck')])])
+        result = M.collect(M.run_isolated(lambda send: M.reproduce(data, Crash(ask('select_card', opt(spec='h1', code=A), opt(spec='1', code=B))), CARDS, [], M.make_config(1), send)))
+        self.assertEqual([a['index'] for a in result['assumptions']], [0])
+
+    def assertNoChild(self):
+        with self.assertRaises(ChildProcessError):
+            os.waitpid(-1, os.WNOHANG)
+
+    def test_child_is_always_reaped(self):
+        def fail(send):
+            raise ImportError('numpy')
+        M.collect(M.run_isolated(lambda send: {'status': 'complete'}))
+        self.assertNoChild()
+        with self.assertRaises(M.Unavailable):
+            M.collect(M.run_isolated(fail))
+        self.assertNoChild()
+        def hang(send):
+            send({'log': []})
+            time.sleep(60)
+        rows = M.run_isolated(hang)
+        next(rows)
+        began = time.monotonic()
+        rows.close()
+        self.assertLess(time.monotonic() - began, 10)
+        self.assertNoChild()
 
     def test_errors(self):
         def work(error):
@@ -425,6 +794,16 @@ class Process(unittest.TestCase):
         self.assertEqual(self.main(route([END], goal=[(B, None)]), start, TURN_2)[0], 1)  # 目標に届かない
         self.assertEqual(self.main(route([idle('summon', card(B, 'hand'))]), start)[0], 1)
         self.assertEqual(self.main('{}')[0], 2)
+        for change in (lambda r: r['responses'][0]['action']['card'].update(code=[]), lambda r: r['final_board'].update(self=None),
+                       lambda r: r.update(responses={}), lambda r: r['responses'][0].update(step=0)):
+            bad = route([idle('summon', card(A, 'hand'))])
+            change(bad['route'])
+            code, out, err = self.main(bad)
+            self.assertEqual((code, out), (2, ''))
+            self.assertIn('エラー', err)
+        with self.assertRaises(SystemExit) as stop, contextlib.redirect_stderr(io.StringIO()):
+            M.main(['-', '--seed', '-1'])
+        self.assertEqual(stop.exception.code, 2)
 
     def test_engine_missing(self):
         with tempfile.TemporaryDirectory() as empty, mock.patch.object(M.D, 'REPO', Path(empty)), mock.patch.object(M.D, 'ASSETS', Path(empty)), \
