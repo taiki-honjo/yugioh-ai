@@ -4,7 +4,7 @@
 //   node board_sim_replay.mjs <エンジンのフォルダ>  < {"deck":[..],"hand":[..],"extra":[..],"route":[..]}
 //
 // 呼び出しの手順と構造体の並びは、サイトの search.worker（2026-12-31 版）に合わせている。
-import { readFileSync } from 'node:fs';
+import { readFileSync, readlinkSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
@@ -15,6 +15,14 @@ const DUMMY_DECK = 20; // 山札が尽きないように、サイトがデッキ
 const MAX_RESPONSES = 1000; // 公開サンプルの最大は 124（board_sim_decode.py と同じ）
 const MAX_OUTPUT = 15 * 1024 * 1024; // 盤面などの合計。board_sim_decode.py の stdout の上限 16 MiB に、JSON の記号の分を残す
 
+const hostNetNs = process.env.BOARD_SIM_HOST_NET_NS;
+if (hostNetNs) {
+  const currentNetNs = readlinkSync('/proc/self/ns/net');
+  if (!/^net:\[[0-9]+\]$/.test(currentNetNs) || currentNetNs === hostNetNs) {
+    throw new Error(`ネットワーク名前空間の隔離を確認できません (${currentNetNs})`);
+  }
+}
+
 const dir = resolve(process.argv[2]);
 const input = JSON.parse(readFileSync(0, 'utf8'));
 if (!Array.isArray(input.route) || input.route.length > MAX_RESPONSES) throw new Error(`応答が多すぎる（上限 ${MAX_RESPONSES}）`);
@@ -23,11 +31,12 @@ const M = await createEngine({ wasmBinary: readFileSync(`${dir}/search_engine.wa
 const view = () => new DataView(M.HEAPU8.buffer);
 let written = 0;
 const spend = (size) => {
+  if (!Number.isInteger(size) || size < 0) throw new Error(`不正な出力サイズです: ${size}`);
   written += size;
   if (written > MAX_OUTPUT) throw new Error(`盤面の出力が大きすぎる（上限 ${MAX_OUTPUT} バイト）`);
 };
 const hex = (ptr, size) => {
-  if (size > BUFFER) throw new Error(`エンジンの出力が大きすぎる: ${size}`);
+  if (!Number.isInteger(size) || size < 0 || size > BUFFER) throw new Error(`エンジンの出力サイズが不正です: ${size}`);
   spend(size * 2);
   return Buffer.from(M.HEAPU8.slice(ptr, ptr + size)).toString('hex');
 };
@@ -64,6 +73,7 @@ const query = (player, location) => {
 const board = () => [0, 1].map((player) => Object.fromEntries(Object.entries(LOCATIONS).map(([name, bit]) => [name, query(player, bit)])));
 const prompt = () => {
   const size = M._se_prompt(defs, state, buffer, BUFFER);
+  if (size < 0) throw new Error(`問い合わせサイズが不正です: ${size}`);
   return size ? hex(buffer, size) : null;
 };
 const respond = (answer) => {
@@ -78,7 +88,9 @@ const respond = (answer) => {
 const recordsEffects = !!M._se_used_effects_record;
 M._se_used_effects_record?.(1);
 const usedEffects = () => {
-  const count = Math.min(M._se_used_effects?.(buffer, BUFFER / 16) ?? 0, BUFFER / 16);
+  const raw = M._se_used_effects?.(buffer, BUFFER / 16) ?? 0;
+  if (!Number.isInteger(raw) || raw < 0) throw new Error(`効果記録の件数が不正です: ${raw}`);
+  const count = Math.min(raw, BUFFER / 16);
   spend(count * 36); // [u32, u32, u32] を十進で書いたときの最大
   return Array.from({ length: count }, (_, i) => [0, 4, 8].map((offset) => view().getUint32(buffer + i * 16 + offset, true)));
 };

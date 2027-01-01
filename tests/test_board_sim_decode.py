@@ -534,7 +534,7 @@ class DownloadTest(unittest.TestCase):
 
     def test_content_length(self):
         self.assertEqual([self.get(b'abc', n) for n in ('3', None)], [b'abc', b'abc'])
-        for length in ('x', '', '-3', '+3', '3.0', '３', '3, 3', '9' * 5000):
+        for length in ('x', '', '-3', '+3', '3.0', '３', '3, 3', '9' * 5000, '\u00a03', '\u30003', '3\n'):
             with self.assertRaisesRegex(M.RouteError, 'Content-Length', msg=length[:9]):
                 self.get(b'abc', length)
         for length in ('4', '2', '0'):
@@ -567,12 +567,16 @@ class DownloadTest(unittest.TestCase):
 class ReplayTest(unittest.TestCase):
     def call(self, *, sandbox=('box', '--'), result=None, route=(), allow=False, node='/bin/node'):
         result = result or (0, json.dumps({**TRACE, 'steps': []}).encode(), b'')
-        with mock.patch.object(M.shutil, 'which', return_value=node), mock.patch.object(M, 'find_sandbox', return_value=sandbox), \
-                mock.patch.object(M, 'run_limited', return_value=result) as limited, contextlib.redirect_stderr(io.StringIO()) as err:
-            try:
-                M.run_engine(Path('/tmp'), {'route': list(route)}, allow)
-            finally:
-                self.limited, self.err = limited, err.getvalue()
+        with tempfile.TemporaryDirectory() as d:
+            folder = Path(d)
+            for name in M.ENGINE_FILES:
+                (folder / name).write_bytes(b'x')
+            with mock.patch.object(M.shutil, 'which', return_value=node), mock.patch.object(M, 'find_sandbox', return_value=sandbox), \
+                    mock.patch.object(M, 'run_limited', return_value=result) as limited, contextlib.redirect_stderr(io.StringIO()) as err:
+                try:
+                    M.run_engine(folder, {'route': list(route)}, allow, version='unregistered')
+                finally:
+                    self.limited, self.err = limited, err.getvalue()
         return limited.call_args.args[0]
 
     def test_node_is_restricted(self):
@@ -592,7 +596,7 @@ class ReplayTest(unittest.TestCase):
         self.assertEqual(self.call(allow=True)[0], 'box')  # 隔離できるなら、許可があっても隔離する
 
     def test_sandbox_must_really_isolate(self):
-        def find(*outputs, tools=('bwrap', 'unshare')):
+        def find(*outputs, tools=('bwrap',)):
             results = [o if isinstance(o, Exception) else mock.Mock(returncode=o[0], stdout=o[1]) for o in outputs]
             with mock.patch.object(M.shutil, 'which', side_effect=lambda t: f'/bin/{t}' if t in tools else None), \
                     mock.patch.object(M.os, 'readlink', return_value='net:[1]'), mock.patch.object(M.subprocess, 'run', side_effect=results):
@@ -601,14 +605,14 @@ class ReplayTest(unittest.TestCase):
 
         self.assertEqual(find((0, 'net:[2]')), '/bin/bwrap')
         for failed in ((0, 'net:[1]'), (1, 'net:[2]'), (0, ''), (0, 'x'), OSError('x'), subprocess.TimeoutExpired('x', 1)):
-            self.assertEqual(find(failed, (0, 'net:[2]')), '/bin/unshare', failed)
-            self.assertIsNone(find(failed, failed), failed)
+            self.assertIsNone(find(failed), failed)
         self.assertIsNone(find(tools=()))
         with mock.patch.object(M.os, 'readlink', side_effect=OSError):
             self.assertIsNone(M.find_sandbox('/bin/node', Path('/x')))
-        bwrap, unshare = M.sandbox_commands('/bin/node', Path('/x'))
-        self.assertIn('--unshare-all', bwrap)
-        self.assertTrue({'--net', '--map-root-user'} <= set(unshare))
+        commands = M.sandbox_commands('/bin/node', Path('/x'))
+        self.assertEqual(len(commands), 1)
+        self.assertEqual(commands[0][0], 'bwrap')
+        self.assertIn('--unshare-all', commands[0])
 
     def test_response_limit(self):
         self.call(route=[0] * M.MAX_RESPONSES)
@@ -618,6 +622,8 @@ class ReplayTest(unittest.TestCase):
         script = M.REPLAY.read_text(encoding='utf-8')
         self.assertIn(f'MAX_RESPONSES = {M.MAX_RESPONSES};', script)
         self.assertIn(f'DUMMY_DECK = {M.DUMMY_DECK};', script)
+        self.assertIn('BOARD_SIM_HOST_NET_NS', script)
+        self.assertIn('size < 0', script)
 
     def test_bad_output(self):
         good = TRACE['steps'][0]
@@ -634,9 +640,21 @@ class ReplayTest(unittest.TestCase):
         for data in bad:
             with self.assertRaises(M.RouteError, msg=data[:80]):
                 M.parse_trace(data, 21)
-        for data in (b'00', b'ff00000000', b'1000000001000000'):  # 長さの食い違う盤面データ
-            with self.assertRaises(M.RouteError):
+        for data in (b'00', b'ff00000000', b'1000000001000000',
+                     # 壊れた盤面レコード（フラグ欠落・末尾余剰バイト・未知フラグ）
+                     b'0c0000000000000001000000',
+                     b'1400000003000000010000000200000099999999',
+                     b'10000000030000800100000002000000'):
+            with self.assertRaises(M.RouteError, msg=data):
                 M.parse_query(bytes.fromhex(data.decode()))
+        # MSG 10 で controller=2 のカードは拒否
+        bad_battle = bytes([10, 0, 1]) + (1000).to_bytes(4, 'little') + bytes([2, 4, 0]) + (0).to_bytes(4, 'little') + bytes([0, 0, 0])
+        with self.assertRaisesRegex(M.RouteError, 'コントローラー'):
+            M.parse_prompt(bad_battle)
+        # MSG 24 で同一ゾーンの重複指定は拒否
+        dup_prompt = M.parse_prompt(bytes([24, 0, 2]) + (0).to_bytes(4, 'little'))
+        with self.assertRaisesRegex(M.RouteError, '重複'):
+            M.interpret(dup_prompt, [0, 4, 0, 0, 4, 0])
         with self.assertRaisesRegex(M.RouteError, '終了コード 9.*だめ'):
             self.call(result=(9, b'', 'だめ'.encode() + b'\xff'))
 

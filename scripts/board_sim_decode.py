@@ -314,6 +314,8 @@ class Reader:
     def card(self, extra: Optional[str] = None) -> dict:
         """extra: description(u32) / sum(u32) / counter(u16) / direct_attack(u8) / sub(u8: 表示形式・X素材の番号・リリース数)"""
         code, controller, location, sequence = self.uint(4), self.uint(1), self.uint(1), self.uint(1)
+        if controller > 1:
+            raise RouteError(f'カードのコントローラーが不正です: {controller}')
         place = LOCATIONS.get(location & ~OVERLAY)
         if place is None:
             raise RouteError(f'未知の場所コードです: {location}')
@@ -408,7 +410,8 @@ def parse_prompt(data: bytes) -> dict:
     return p
 
 
-QUERY_FIELDS = (0x1, 0x2, 0x8, 0x10, 0x20, 0x40, 0x80, 0x100, 0x200)
+QUERY_U32_PRE = (0x1, 0x2, 0x4, 0x8, 0x10, 0x20, 0x40, 0x80, 0x100, 0x200, 0x400, 0x800, 0x1000, 0x2000, 0x4000)
+QUERY_KNOWN_MASK = sum(QUERY_U32_PRE) | 0x8000 | 0x10000 | 0x20000 | 0x40000 | 0x80000 | 0x200000 | 0x400000 | 0x800000
 
 
 def parse_query(data: bytes) -> list[dict]:
@@ -422,10 +425,27 @@ def parse_query(data: bytes) -> list[dict]:
         if size == 4:
             continue
         flags = body.uint(4)
-        values = {bit: body.uint(4) for bit in QUERY_FIELDS if flags & bit}
-        where = values.get(0x2, 0)
-        out.append({'code': values.get(0x1, 0), 'sequence': where >> 16 & 255, 'position': where >> 24 & 127,
-                    'materials': [body.uint(4) for _ in range(body.uint(4))] if flags & 0x10000 else []})
+        if flags & ~QUERY_KNOWN_MASK or not (flags & 0x1) or not (flags & 0x2):
+            raise RouteError('エンジンの盤面レコードが壊れています')
+        values = {bit: body.uint(4) for bit in QUERY_U32_PRE if flags & bit}
+        if flags & 0x8000:
+            for _ in range(body.uint(4)):
+                body.uint(4)
+        materials = [body.uint(4) for _ in range(body.uint(4))] if flags & 0x10000 else []
+        if flags & 0x20000:
+            for _ in range(body.uint(4)):
+                body.uint(4)
+        for bit in (0x40000, 0x80000, 0x200000, 0x400000):
+            if flags & bit:
+                body.uint(4)
+        if flags & 0x800000:
+            body.uint(4)
+            body.uint(4)
+        if body.pos != len(body.data):
+            raise RouteError('エンジンの盤面レコードが壊れています')
+        where = values[0x2]
+        out.append({'code': values[0x1], 'sequence': where >> 16 & 255, 'position': where >> 24 & 127,
+                    'materials': materials})
     if pos != len(data):
         raise RouteError('エンジンの盤面データの後ろに余分なデータがあります')
     return out
@@ -495,11 +515,15 @@ def interpret(prompt: dict, response: Any) -> dict:
             return action
     elif kind in ('place', 'disable_field') and number is None:
         if response and len(response) % 3 == 0 and len(response) // 3 == max(1, prompt['count']):
-            places = []
+            places, seen = [], set()
             for controller, location, sequence in zip(*[iter(response)] * 3):
                 name = LOCATIONS.get(location)
                 if controller > 1 or name not in ('mzone', 'szone'):
                     raise RouteError(f'未知のゾーンです: {[controller, location, sequence]}')
+                key = (controller, name, sequence)
+                if key in seen:
+                    raise RouteError(f'同じゾーンが重複しています: {[controller, location, sequence]}')
+                seen.add(key)
                 place = {'controller': controller, 'location': name, 'sequence': sequence, 'zone': zone_index(name, sequence)}
                 if place not in prompt['places']:
                     raise RouteError(f'選べないゾーンです: {[controller, location, sequence]}')
@@ -706,7 +730,7 @@ def download(url: str) -> bytes:
     request = urllib.request.Request(url, headers={'User-Agent': 'board-sim-decode'})
     with urllib.request.build_opener(SameOriginRedirect).open(request, timeout=60) as r:
         length = r.headers.get('Content-Length')
-        if length is not None and not re.fullmatch(r'[0-9]{1,18}', length.strip()):
+        if length is not None and not re.fullmatch(r'[ \t]*[0-9]{1,18}[ \t]*', length, re.ASCII):
             raise RouteError(f'Content-Length が不正です（{length[:40]!r}）: {url}')
         expected = None if length is None else int(length)
         if expected is not None and expected > MAX_ENGINE_FILE:
@@ -719,9 +743,10 @@ def download(url: str) -> bytes:
     return data
 
 
-def verify_engine(folder: Path, version: str) -> None:
-    """4 ファイルがそろい、登録済みの版なら SHA-256 も一致することを確かめる。"""
+def verify_engine(folder: Path, version: str) -> dict[str, bytes]:
+    """4 ファイルがそろい、登録済みの版なら SHA-256 も一致することを確かめ、検証済みバイト列を返す。"""
     known = ENGINE_SHA256.get(version)
+    blobs: dict[str, bytes] = {}
     for name in ENGINE_FILES:
         path = folder / name
         try:
@@ -729,14 +754,19 @@ def verify_engine(folder: Path, version: str) -> None:
                 raise RouteError(f'エンジン {version} の {name} がありません（{folder} を消すと取得し直します）')
             if path.stat().st_size > MAX_ENGINE_FILE:
                 raise RouteError(f'エンジン {version} の {name} が大きすぎます')
+            with path.open('rb') as f:
+                data = f.read(MAX_ENGINE_FILE + 1)
+            if len(data) > MAX_ENGINE_FILE:
+                raise RouteError(f'エンジン {version} の {name} が大きすぎます')
             if known:
-                with path.open('rb') as f:
-                    actual = hashlib.file_digest(f, 'sha256').hexdigest()
+                actual = hashlib.sha256(data).hexdigest()
                 if actual != known[name]:
                     raise RouteError(f'エンジン {version} の {name} の SHA-256 が登録値と違います（{actual}）。'
                                      f'キャッシュが壊れた場合は {folder} を消すと取得し直します')
+            blobs[name] = data
         except OSError as e:
             raise RouteError(f'エンジン {version} の {name} を読めません: {e}') from e
+    return blobs
 
 
 def ensure_engine(version: str, root: Path, offline: bool = False, get: Callable[[str], bytes] = download,
@@ -810,19 +840,15 @@ def engine_input(share: dict, cards: Cards) -> dict:
 
 
 def sandbox_commands(node: str, folder: Path) -> list[list[str]]:
-    """通信を OS のレベルで断つ起動のしかたの候補。上から順に試す。"""
-    # bwrap は必要なファイルだけを見せるので、/run などの UNIX ソケット（ネットワーク名前空間では隔離されない）にも届かない
+    """通信とホストの UNIX ソケットを OS レベルで断つ起動のしかた（bwrap のみ）。"""
+    # bwrap は必要なファイルだけを見せるので、/run や他パスの UNIX ソケット（ネットワーク名前空間では隔離されない）にも届かない
     shown = [x for path in ('/usr', '/lib', '/lib64', '/etc/ld.so.cache') for x in ('--ro-bind-try', path, path)]
     shown += [x for path in (node, str(folder), str(REPLAY)) for x in ('--ro-bind', path, path)]
-    return [['bwrap', '--unshare-all', '--die-with-parent', *shown, '--proc', '/proc', '--dev', '/dev', '--'],
-            # unshare ではファイルが全部見えるので、docker.sock などのある /run だけは隠す
-            ['unshare', '--net', '--mount', '--map-root-user', '--', 'sh', '-c', 'mount -t tmpfs none /run && exec "$@"', 'sh']]
+    return [['bwrap', '--unshare-all', '--die-with-parent', *shown, '--proc', '/proc', '--dev', '/dev', '--']]
 
 
 def find_sandbox(node: str, folder: Path) -> Optional[list[str]]:
-    """実際にネットワーク名前空間が分かれる起動のしかたを返す。無ければ None。
-
-    隔離できなくても正常終了する道具がある（例: 制限された環境の systemd-run --user -p PrivateNetwork=yes）ので、終了コードだけでは信用しない。"""
+    """実際にネットワーク名前空間が分かれる起動のしかたを返す。無ければ None。"""
     try:
         host = os.readlink('/proc/self/ns/net')
     except OSError:
@@ -843,14 +869,16 @@ def find_sandbox(node: str, folder: Path) -> Optional[list[str]]:
     return None
 
 
-def run_limited(command: list[str], data: bytes, timeout: float = REPLAY_TIMEOUT, limits: tuple[int, int] = (MAX_STDOUT, MAX_STDERR)) -> tuple[int, bytes, bytes]:
+def run_limited(command: list[str], data: bytes, timeout: float = REPLAY_TIMEOUT, limits: tuple[int, int] = (MAX_STDOUT, MAX_STDERR),
+                extra_env: Optional[dict[str, str]] = None) -> tuple[int, bytes, bytes]:
     """コマンドを動かし、(終了コード, stdout, stderr) を返す。出力か時間が上限を超えたら、子孫ごと止めて RouteError。"""
     deadline = time.monotonic() + timeout
+    env = {'PATH': os.environ.get('PATH', ''), **(extra_env or {})}
     with tempfile.TemporaryFile() as stdin:
         stdin.write(data)
         stdin.seek(0)
         process = subprocess.Popen(command, stdin=stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True,
-                                   env={'PATH': os.environ.get('PATH', '')})
+                                   env=env)
     try:
         outputs = (bytearray(), bytearray())
         with selectors.DefaultSelector() as selector:
@@ -909,26 +937,38 @@ def parse_trace(data: bytes, responses: int) -> dict:
     return trace
 
 
-def run_engine(folder: Path, payload: dict, allow_unisolated: bool = False) -> dict:
+def run_engine(folder: Path, payload: dict, allow_unisolated: bool = False, version: Optional[str] = None) -> dict:
     if len(payload['route']) > MAX_RESPONSES:
         raise RouteError(f'手順の応答が多すぎます: {len(payload["route"])} 個（上限 {MAX_RESPONSES}）')
     node = shutil.which('node')
     if not node:
         raise RouteError('手順の再生に必要な Node.js（node）がありません')
-    # サイトから取得したコードを動かすので、通信は OS の隔離で断ち、さらに Node の --permission（22.13 以降）で
-    # 読めるファイルを絞り、書き込みと子プロセスを禁じる
-    node, folder = os.path.realpath(node), folder.resolve()
-    sandbox = find_sandbox(node, folder)
-    if sandbox is None:
-        if not allow_unisolated:
-            raise RouteError('通信を隔離して再生する手段（bwrap か unshare --net）がこの環境で使えないので、再生しません'
-                             '（隔離なしで動かす場合だけ --allow-unisolated-replay を付ける）')
-        print('[board-sim-decode] 警告: 通信を隔離せずに再生します', file=sys.stderr)
-    flags = ['--permission', f'--allow-fs-read={folder}', f'--allow-fs-read={REPLAY}']
-    try:
-        code, out, err = run_limited([*(sandbox or []), node, *flags, str(REPLAY), str(folder)], json.dumps(payload).encode())
-    except (OSError, subprocess.TimeoutExpired) as e:
-        raise RouteError(f'エンジンを動かせません: {e}') from e
+    # 共有キャッシュの書き換え（TOCTOU）を防ぐため、検証済みの 4 ファイルを毎回このプロセス専用の 0700 一時フォルダへ複写してから渡す
+    blobs = verify_engine(folder, version if version is not None else folder.name)
+    node = os.path.realpath(node)
+    with tempfile.TemporaryDirectory(prefix='board-sim-engine-') as staged_dir:
+        staged = Path(staged_dir).resolve()
+        for name, raw in blobs.items():
+            (staged / name).write_bytes(raw)
+        sandbox = find_sandbox(node, staged)
+        if sandbox is None:
+            if not allow_unisolated:
+                raise RouteError('通信を隔離して再生する手段（bwrap）がこの環境で使えないので、再生しません'
+                                 '（隔離なしで動かす場合だけ --allow-unisolated-replay を付ける）')
+            print('[board-sim-decode] 警告: 通信を隔離せずに再生します', file=sys.stderr)
+        extra_env: dict[str, str] = {}
+        flags = ['--permission', f'--allow-fs-read={staged}', f'--allow-fs-read={REPLAY}']
+        if sandbox is not None:
+            try:
+                extra_env['BOARD_SIM_HOST_NET_NS'] = os.readlink('/proc/self/ns/net')
+                flags.append('--allow-fs-read=/proc/self/ns/net')
+            except OSError as e:
+                raise RouteError(f'ネットワーク名前空間を確認できません: {e}') from e
+        try:
+            code, out, err = run_limited([*(sandbox or []), node, *flags, str(REPLAY), str(staged)],
+                                         json.dumps(payload).encode(), extra_env=extra_env)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            raise RouteError(f'エンジンを動かせません: {e}') from e
     if code:
         raise RouteError(f'エンジンの再生が失敗しました（終了コード {code}）: {err.decode("utf-8", "replace").strip()[-800:]}')
     return parse_trace(out, len(payload['route']))
@@ -1055,7 +1095,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             folder = ensure_engine(share['engine_version'], args.engine_dir or cache_root(), args.offline,
                                    allow_unverified=args.allow_unverified_engine)
             cards = Cards(cdb, load_ledger(folder))
-            trace = run_engine(folder, engine_input(share, cards), args.allow_unisolated_replay)
+            trace = run_engine(folder, engine_input(share, cards), args.allow_unisolated_replay, version=share['engine_version'])
             route = describe_trace(share['route'], trace, cards)
             route['goal_reached'] = route['status'] == 'complete' and goal_reached(share, route['final_board'], cards)
         except RouteError as e:
