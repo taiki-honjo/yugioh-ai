@@ -100,9 +100,9 @@ class ArenaState:
                 card_db=self.db,
                 model_pool=self.pool,
                 deck0="Artmage",
-                deck1="BrandedDracotail",
+                deck1="Map40B",
                 model0_id="artmage-s0090",  # 2026-12-12 adopted (before: artmage-s0130)
-                model1_id="dracotail-s0130",  # 2026-12-11 adopted (before: dracotail-s0040)
+                model1_id="yummy-r9b-3plus1-s0050",  # 2027-01-02 adopted (before: dracotail-s0130)
                 ctrl0="human",
                 ctrl1="ai",
                 mode="practice",

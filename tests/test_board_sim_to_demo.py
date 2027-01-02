@@ -628,7 +628,7 @@ class Main(unittest.TestCase):
         arena = re.findall(r'^        "id": "(\w+)"', (REPO / 'duel_arena/catalog.py').read_text(encoding='utf-8'), re.M)
         self.assertEqual(set(T.OPPONENTS), {*arena, 'SacredBeasts'} - {'SkyStriker'})
         self.assertIn('SkyStriker', arena)
-        rows = [json.loads(self.run_main('check', '{route}', '--deck', 'Mine', '--json', '--seed', str(s))[1]) for s in range(1, 8)]
+        rows = [json.loads(self.run_main('check', '{route}', '--deck', 'Mine', '--json', '--seed', str(s))[1]) for s in range(1, len(T.OPPONENTS) + 2)]
         self.assertEqual([r['opponent'] for r in rows], [*T.OPPONENTS, T.OPPONENTS[0]])
         self.assertEqual(rows[0]['default_opponents'], list(T.OPPONENTS))
 

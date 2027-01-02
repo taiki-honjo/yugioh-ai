@@ -4,7 +4,7 @@
 
 | デッキ | モデル | 根拠 |
 |---|---|---|
-| [ヤミー](decks/yummy.md) | 候補 000731526-s0020 | [curtain-yummy-openings-20261217](../experiments/curtain-yummy-openings-20261217/combat-20261218/through-v1/comparison.json) |
+| [ヤミー](decks/yummy.md) | 採用 001901980-s0050 (`R9b 3+1`・ガード推奨) | [yummy-map40b-20261223](../experiments/yummy-map40b-20261223/ADOPTED.json) |
 | [ドラゴンテイル](decks/dracotail.md) | 採用 004937580-s0130 | [dracotail-ai-20261128](../experiments/dracotail-ai-20261128/ADOPTED.json) |
 | [道化](decks/clown.md) | 採用 002467781-s0075 | [clown-rl-20261115](../experiments/clown-rl-20261115/ADOPTED.json) |
 | [エルフェンノーツ](decks/elfnotes.md) | 採用 008840284-s0240 | [elfnotes-rl-20261114](../experiments/elfnotes-rl-20261114/ADOPTED.json) |

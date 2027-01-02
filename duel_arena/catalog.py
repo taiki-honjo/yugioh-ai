@@ -371,6 +371,35 @@ DECK_CATALOG: List[Dict[str, Any]] = [
         ],
     },
     {
+        "id": "Map40B",
+        "name": "ヤミー (Map40B)",
+        # 2027-01-02 user 「3番も行って欲しい」: formal adoption of R9b 3+1 s0050; run_arena.sh mounts
+        # assets/deck/engine-decks-20270102 (existing 6 decks + Map40B.ydk) over DECKS_DIR.
+        "ydk": str(REPO_ROOT / "assets/deck/engine-decks-20270102/Map40B.ydk"),
+        "models": [
+            {
+                "id": "yummy-r9b-3plus1-s0050",
+                "label": "採用 RL R9b 3+1 s0050 (2027-01-02、自陣無効化ガード推奨)",
+                "base": str(EXP / "yummy-map40b-20261223/train_map40b/run-r9b-3plus1/checkpoints/001901980-s0050/base.flax_model"),
+                "head": str(EXP / "yummy-map40b-20261223/train_map40b/run-r9b-3plus1/checkpoints/001901980-s0050/chain-head.flax_model"),
+                "value_trained": True,
+                "value_target": VALUE_TARGET_DESC,
+                "calibration_status": "uncalibrated",
+                "benchmark_note": "未見256組(3,072局): ガードON 67.35%（先67.64%/後67.06%, 道化78.7%・LDDM 71.3%・エルフ66.8%・ドラテ67.6%・アルト60.5%・三幻魔59.2%）、OFF 66.67%、holdout 100/100",
+            },
+            {
+                "id": "yummy-r6-s0060",
+                "label": "旧採用基準 RL R6 s0060 (2026-12-30)",
+                "base": str(EXP / "yummy-map40b-20261223/train_map40b/run-r6-full/checkpoints/002250010-s0060/base.flax_model"),
+                "head": str(EXP / "yummy-map40b-20261223/train_map40b/run-r6-full/checkpoints/002250010-s0060/chain-head.flax_model"),
+                "value_trained": True,
+                "value_target": VALUE_TARGET_DESC,
+                "calibration_status": "uncalibrated",
+                "benchmark_note": "未見256組(3,072局・OFF): 64.45%（先65.17%/後63.74%）、holdout 100/100",
+            },
+        ],
+    },
+    {
         "id": "SkyStriker",
         "name": "閃刀姫 (SkyStriker)",
         "ydk": str(DECKS_DIR / "SkyStriker.ydk"),

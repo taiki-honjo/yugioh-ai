@@ -48,7 +48,7 @@ import board_sim_reproduce as M  # noqa: E402
 SCHEMA, LINE_SCHEMA = 'board-sim-to-demo/1', 'board-sim-line/2'
 HAND_SIZE = 5
 # 既定の相手（AGENTS.md の学習相手）: アリーナの全デッキから SkyStriker を除き、三幻魔を含める。1 局の相手はシードで順に選ぶ
-OPPONENTS = ('Artmage', 'BrandedDracotail', 'ClownTroupe', 'ElfnotesKewlTune', 'LightDarkDarkMagician', 'SacredBeasts')
+OPPONENTS = ('Artmage', 'BrandedDracotail', 'ClownTroupe', 'ElfnotesKewlTune', 'LightDarkDarkMagician', 'Map40B', 'SacredBeasts')
 EXCLUDED_OPPONENT = 'SkyStriker'
 TOKEN = 0x4000
 EXTRA_TYPES = 0x40 | 0x2000 | 0x800000 | 0x4000000  # 融合・シンクロ・エクシーズ・リンク
