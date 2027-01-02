@@ -104,6 +104,7 @@ exec docker run --rm "${TTY_ARGS[@]}" \
   -e OMP_NUM_THREADS=2 \
   -e OPENBLAS_NUM_THREADS=2 \
   -e MALLOC_ARENA_MAX=2 \
+  -e YGO_SELF_NEGATE_GUARD \
   -e PYTHONUSERBASE="$USERBASE" \
   -v "$REPO_ROOT:$REPO_ROOT:ro" \
   -v "$SCRIPT_DIR:$SCRIPT_DIR:rw" \

@@ -27,6 +27,7 @@ MAIN_TREE = 'メイン作業ツリーの絶対パスか未追跡の experiments/
 
 # モジュール -> {CI で動かさない「クラス」または「クラス.テスト」: 理由}
 SUITE: dict[str, dict[str, str]] = {
+    'test_arena_self_negate_guard': {'EngineTest': 'numpy・JAX とアリーナの未追跡資産が必要（probe_container.sh で動かす）'},
     'test_board_sim_collect_failures': {},
     'test_board_sim_compare_decks': {},
     'test_board_sim_compare_routes': {},
