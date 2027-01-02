@@ -399,6 +399,7 @@ class DuelSession:
         self.pending_next_rstate = None
         self.guard_replaced = {0: 0, 1: 0}  # AI moves changed by SELF_NEGATE_GUARD and played (not lowered by undo / rewind)
         self.saved_guard_status: Optional[Dict[str, Any]] = None  # preserved from loaded replay metadata
+        self._guard_dirty = False  # True once the live guard replaces a played move in this session
 
         # Branch archive: keeps full history of original + forked branches
         self._branch_seq = 0
@@ -1382,6 +1383,7 @@ class DuelSession:
             return
         tp = int(self.info["to_play"][0])
         self.guard_replaced[tp] += 1
+        self._guard_dirty = True
         if self._is_secret_mode() and tp != self._viewer_perspective():
             return  # do not leak hidden opponent hand/set info via server logs
         print(f"[self-negate-guard] session={self.session_id} step={len(self.action_history)} seat={tp} "
@@ -1389,6 +1391,12 @@ class DuelSession:
 
     def _guard_status(self, viewer: Optional[int] = None) -> Dict[str, Any]:
         return self_negate.status(SELF_NEGATE_GUARD, self.guard_replaced, viewer)
+
+    def _export_guard_status(self) -> Optional[Dict[str, Any]]:
+        saved = getattr(self, "saved_guard_status", None)
+        if saved is not None and not getattr(self, "_guard_dirty", False):
+            return json.loads(json.dumps(saved))
+        return self._guard_status() if SELF_NEGATE_GUARD is not None else None
 
     def ai_step(self, expected_version: Optional[int] = None) -> Dict[str, Any]:
         self.check_state_version(expected_version)
@@ -1456,7 +1464,7 @@ class DuelSession:
                 "ctrl1": self.ctrl[1],
                 "use_position_adapter": self.use_position_adapter,
                 "environment_hashes": self._training_env_hashes,
-                **({"self_negate_guard": guard_meta} if (guard_meta := (self._guard_status() if SELF_NEGATE_GUARD is not None else getattr(self, "saved_guard_status", None))) is not None else {}),
+                **({"self_negate_guard": guard_meta} if (guard_meta := self._export_guard_status()) is not None else {}),
                 "finished": bool(self.done),
                 "end_info": self.end_info,
                 "undos": list(getattr(self, "_undos", [])),
@@ -1775,7 +1783,7 @@ class DuelSession:
             "eval_version": EVAL_VERSION,
             "eval_type": EVAL_TYPE_LABEL,
             "environment_hashes": env_hashes,
-            **({"self_negate_guard": guard_meta} if (guard_meta := (self._guard_status() if SELF_NEGATE_GUARD is not None else getattr(self, "saved_guard_status", None))) is not None else {}),
+            **({"self_negate_guard": guard_meta} if (guard_meta := self._export_guard_status()) is not None else {}),
             "action_history": list(cur_branch["action_history"]),
             "actions": actions_detail,
             "end_info": cur_branch["end_info"],

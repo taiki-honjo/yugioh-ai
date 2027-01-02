@@ -10,6 +10,7 @@ import re
 import sqlite3
 import sys
 import tempfile
+import threading
 import types
 import unittest
 from unittest import mock
@@ -230,8 +231,9 @@ class EngineTest(Env):
         guard = self.from_env('all')
         E = self.E
         s = self.session(snap([(0, FUWA)], use(ASH), *NO), None)
-        s.saved_guard_status = {'enabled': True, 'scope': 'all', 'cdb': 'ja-latest-cards.cdb', 'replaced': {'0': 1, '1': 0}}
+        s.saved_guard_status = {'enabled': True, 'scope': 'learner', 'cdb': 'orig-cards.cdb', 'replaced': {'0': 1, '1': 0}}
         s.guard_replaced = {0: 1, 1: 0}
+        s._guard_dirty = False
         s.deck0 = s.deck1 = 'Map40B'
         s.seed, s.custom_fixture, s.fixture_draw_count = 1, None, 0
         s.parent_session_id, s.disclosed_review = None, False
@@ -246,9 +248,53 @@ class EngineTest(Env):
             with mock.patch.object(E, 'SELF_NEGATE_GUARD', None):
                 off_data = s.export_replay()
             self.assertEqual(off_data.get('self_negate_guard'), s.saved_guard_status)
+            # Without advancing, re-saving in a different guard-ON config keeps original scope/cdb
             with mock.patch.object(E, 'SELF_NEGATE_GUARD', guard):
-                on_data = s.export_replay()
-            self.assertEqual(on_data['self_negate_guard']['replaced'], {'0': 1, '1': 0})
+                on_unchanged = s.export_replay()
+            self.assertEqual(on_unchanged.get('self_negate_guard'), s.saved_guard_status)
+            # After a live guard replacement in this session, export reflects live guard + accumulated counts
+            s._guard_dirty = True
+            s.guard_replaced[0] = 2
+            with mock.patch.object(E, 'SELF_NEGATE_GUARD', guard):
+                on_dirty = s.export_replay()
+            self.assertEqual(on_dirty['self_negate_guard']['scope'], 'all')
+            self.assertEqual(on_dirty['self_negate_guard']['replaced'], {'0': 2, '1': 0})
+
+    def test_failed_import_rollback_preserves_guard_state(self):
+        from duel_arena import card_db as CDB
+        with mock.patch.object(CDB, 'CardDatabase', return_value=None), \
+             mock.patch.object(self.E, 'ModelPool', return_value=None):
+            from duel_arena import server as S
+        mgr = S.ArenaState.__new__(S.ArenaState)
+        mgr.lock = threading.RLock()
+        mgr.db, mgr.pool = None, None
+        saved = {'enabled': True, 'scope': 'learner', 'cdb': 'orig.cdb', 'replaced': {'0': 1, '1': 2}}
+        old = types.SimpleNamespace(
+            deck0='Map40B', deck1='Map40B', model0_id='a', model1_id='b',
+            ctrl={0: 'ai', 1: 'ai'}, mode='review', seed=1, use_position_adapter=True,
+            reveal_opponent=True, show_hint=True, action_history=[],
+            guard_replaced={0: 1, 1: 2}, saved_guard_status=saved, _guard_dirty=False,
+            close=lambda: None,
+        )
+        mgr.session = old
+        created = []
+
+        def fake_duel_session(**kw):
+            r = types.SimpleNamespace(
+                done=False, guard_replaced={0: 0, 1: 0}, saved_guard_status=None, _guard_dirty=False,
+                _record_step_and_advance=lambda i: None, _sync_active_branch=lambda: None,
+            )
+            created.append(r)
+            return r
+
+        with mock.patch.object(S, 'verify_and_import_replay', side_effect=ValueError('bad replay')), \
+             mock.patch.object(S, 'DuelSession', side_effect=fake_duel_session):
+            with self.assertRaises(ValueError):
+                mgr.import_replay({'bad': True})
+        self.assertIs(mgr.session, created[0])
+        self.assertEqual(mgr.session.guard_replaced, {0: 1, 1: 2})
+        self.assertEqual(mgr.session.saved_guard_status, saved)
+        self.assertFalse(mgr.session._guard_dirty)
 
 
 if __name__ == '__main__':

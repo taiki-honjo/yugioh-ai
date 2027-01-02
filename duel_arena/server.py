@@ -317,6 +317,9 @@ class ArenaState:
                     "reveal_opponent": s.reveal_opponent,
                     "show_hint": s.show_hint,
                     "actions": list(s.action_history),
+                    "guard_replaced": dict(s.guard_replaced),
+                    "saved_guard_status": json.loads(json.dumps(s.saved_guard_status)) if getattr(s, "saved_guard_status", None) is not None else None,
+                    "guard_dirty": bool(getattr(s, "_guard_dirty", False)),
                 }
             # Validate schema/hashes cleanly first before closing active session
             if not isinstance(data, dict):
@@ -352,6 +355,9 @@ class ArenaState:
                             if restored.done:
                                 break
                             restored._record_step_and_advance(a_idx)
+                        restored.guard_replaced = dict(backup["guard_replaced"])
+                        restored.saved_guard_status = backup["saved_guard_status"]
+                        restored._guard_dirty = backup["guard_dirty"]
                         restored._sync_active_branch()
                         self.session = restored
                     except Exception:
