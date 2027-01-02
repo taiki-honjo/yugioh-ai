@@ -206,6 +206,50 @@ class EngineTest(Env):
                 with mock.patch.object(self.E, 'SELF_NEGATE_GUARD', guard):
                     self.assertEqual(s._guard_status(0)['replaced'], {'0': 0, '1': None})
 
+    def test_secret_mode_suppresses_opponent_guard_log(self):
+        guard = self.from_env('all')
+        s = self.session(snap([(1, FUWA)], use(ASH), *NO, p=1), guard, seat=1)
+        s.mode, s.ctrl, s.reveal_opponent = 'match', {0: 'human', 1: 'ai'}, False
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            s.ai_step()
+        self.assertEqual(s.guard_replaced, {0: 0, 1: 1})
+        self.assertEqual(out.getvalue(), '')
+
+    def test_recommended_7th_action_appears_in_top_candidates(self):
+        guard = self.from_env('all')
+        acts = [use(ASH), use(BOSS), use(BOSS), use(BOSS), use(BOSS), use(BOSS), *NO]
+        s = self.session(snap([(0, FUWA)], *acts), guard, logits=(9., float('nan'), 8., 7., 6., 5., 4.))
+        ev = s.current_eval
+        self.assertEqual((ev['recommended_index'], ev['guard_overrode']), (6, True))
+        cands = ev['top_candidates']
+        self.assertEqual(len(cands), 6)
+        self.assertIn(6, [c['index'] for c in cands])
+        self.assertTrue(any(c['index'] == 6 and c['is_ai_top'] for c in cands))
+
+    def test_replay_preserves_saved_guard_metadata_and_counts(self):
+        guard = self.from_env('all')
+        E = self.E
+        s = self.session(snap([(0, FUWA)], use(ASH), *NO), None)
+        s.saved_guard_status = {'enabled': True, 'scope': 'all', 'cdb': 'ja-latest-cards.cdb', 'replaced': {'0': 1, '1': 0}}
+        s.guard_replaced = {0: 1, 1: 0}
+        s.deck0 = s.deck1 = 'Map40B'
+        s.seed, s.custom_fixture, s.fixture_draw_count = 1, None, 0
+        s.parent_session_id, s.disclosed_review = None, False
+        s.active_branch_id = 'main'
+        s.branches = {'main': {'action_history': [], 'step_records': [], 'end_info': None, 'branch_step': None}}
+        fake_deck = {'ydk': '/dev/null'}
+        fake_meta = {'base': '/dev/null', 'head': '/dev/null'}
+        with mock.patch.object(E, 'get_deck_entry', return_value=fake_deck), \
+             mock.patch.object(E, 'resolve_model', return_value=(None, fake_meta)), \
+             mock.patch.object(E, 'file_sha256', return_value='0' * 64), \
+             mock.patch.object(E, 'get_environment_hashes', return_value={}):
+            with mock.patch.object(E, 'SELF_NEGATE_GUARD', None):
+                off_data = s.export_replay()
+            self.assertEqual(off_data.get('self_negate_guard'), s.saved_guard_status)
+            with mock.patch.object(E, 'SELF_NEGATE_GUARD', guard):
+                on_data = s.export_replay()
+            self.assertEqual(on_data['self_negate_guard']['replaced'], {'0': 1, '1': 0})
+
 
 if __name__ == '__main__':
     unittest.main()

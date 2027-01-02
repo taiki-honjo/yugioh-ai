@@ -398,6 +398,7 @@ class DuelSession:
         self.current_actions: List[Dict[str, Any]] = []
         self.pending_next_rstate = None
         self.guard_replaced = {0: 0, 1: 0}  # AI moves changed by SELF_NEGATE_GUARD and played (not lowered by undo / rewind)
+        self.saved_guard_status: Optional[Dict[str, Any]] = None  # preserved from loaded replay metadata
 
         # Branch archive: keeps full history of original + forked branches
         self._branch_seq = 0
@@ -688,6 +689,11 @@ class DuelSession:
             formatted_actions.append(fa)
 
         ranked = sorted(formatted_actions, key=lambda x: x["prob"], reverse=True)
+        shown = list(ranked[:6])
+        if not any(c["index"] == recommended_idx for c in shown):
+            rec_action = next((c for c in formatted_actions if c["index"] == recommended_idx), None)
+            if rec_action is not None:
+                shown = shown[:5] + [rec_action] if len(shown) >= 6 else shown + [rec_action]
         top_candidates = [
             {
                 "index": c["index"],
@@ -697,7 +703,7 @@ class DuelSession:
                 "is_raw_argmax": c["is_raw_argmax"],
                 "code": c["code"],
             }
-            for c in ranked[:6]
+            for c in shown
         ]
 
         self.current_actions = formatted_actions
@@ -1376,7 +1382,8 @@ class DuelSession:
             return
         tp = int(self.info["to_play"][0])
         self.guard_replaced[tp] += 1
-        # no card names: the log may be read while the opponent's hand is still secret
+        if self._is_secret_mode() and tp != self._viewer_perspective():
+            return  # do not leak hidden opponent hand/set info via server logs
         print(f"[self-negate-guard] session={self.session_id} step={len(self.action_history)} seat={tp} "
               f"replaced={self.guard_replaced[tp]}", flush=True)
 
@@ -1449,7 +1456,7 @@ class DuelSession:
                 "ctrl1": self.ctrl[1],
                 "use_position_adapter": self.use_position_adapter,
                 "environment_hashes": self._training_env_hashes,
-                **({"self_negate_guard": self._guard_status()} if SELF_NEGATE_GUARD is not None else {}),
+                **({"self_negate_guard": guard_meta} if (guard_meta := (self._guard_status() if SELF_NEGATE_GUARD is not None else getattr(self, "saved_guard_status", None))) is not None else {}),
                 "finished": bool(self.done),
                 "end_info": self.end_info,
                 "undos": list(getattr(self, "_undos", [])),
@@ -1768,7 +1775,7 @@ class DuelSession:
             "eval_version": EVAL_VERSION,
             "eval_type": EVAL_TYPE_LABEL,
             "environment_hashes": env_hashes,
-            **({"self_negate_guard": self._guard_status()} if SELF_NEGATE_GUARD is not None else {}),
+            **({"self_negate_guard": guard_meta} if (guard_meta := (self._guard_status() if SELF_NEGATE_GUARD is not None else getattr(self, "saved_guard_status", None))) is not None else {}),
             "action_history": list(cur_branch["action_history"]),
             "actions": actions_detail,
             "end_info": cur_branch["end_info"],
@@ -2292,6 +2299,15 @@ def verify_and_import_replay(
         end = data.get("end_info")
         sess._restore_saved_end(end, {"step_index": n_line, "winner": (end or {}).get("winner"), "end_reason": "surrender",
                                       "label": "降参"} if end else None, n_line)
+        saved_guard = data.get("self_negate_guard")
+        if isinstance(saved_guard, dict):
+            sess.saved_guard_status = json.loads(json.dumps(saved_guard))
+            rep = saved_guard.get("replaced")
+            if isinstance(rep, dict):
+                sess.guard_replaced = {
+                    p: rep[str(p)] if type(rep.get(str(p))) is int and rep[str(p)] >= 0 else 0
+                    for p in (0, 1)
+                }
         sess._sync_active_branch()
         return sess
     except Exception:
