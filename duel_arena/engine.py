@@ -51,6 +51,7 @@ from .catalog import (
     resolve_model,
     validate_match_config,
 )
+from . import self_negate
 
 SCHEMA_VERSION = 2
 TRAINING_SCHEMA = 'arena-training-v1'
@@ -91,6 +92,9 @@ _bp_spec = importlib.util.spec_from_file_location("arena_battle_position", str(B
 _bp_mod = importlib.util.module_from_spec(_bp_spec)
 _bp_spec.loader.exec_module(_bp_mod)
 PositionDecision = _bp_mod.PositionDecision
+
+# YGO_SELF_NEGATE_GUARD=learner|all: the AI never negates its own chain link for nothing. None = off (default).
+SELF_NEGATE_GUARD = self_negate.from_env()
 
 OBS_KEYS = ("cards_", "global_", "actions_", "h_actions_")
 CARD_TABLES = {2: 9, 3: 76, 4: 2, 5: 9, 6: 2, 7: 8, 8: 27, 9: 14, 10: 16, 11: 3}
@@ -393,6 +397,7 @@ class DuelSession:
         self.last_human_eval: Optional[Dict[str, Any]] = None
         self.current_actions: List[Dict[str, Any]] = []
         self.pending_next_rstate = None
+        self.guard_replaced = {0: 0, 1: 0}  # AI moves changed by SELF_NEGATE_GUARD and played (not lowered by undo / rewind)
 
         # Branch archive: keeps full history of original + forked branches
         self._branch_seq = 0
@@ -637,6 +642,8 @@ class DuelSession:
                 adapter_note = self.pos_adapters[tp].events[-1]["reason"]
             recommended_idx = int(chosen)
 
+        recommended_idx, guard_overrode = self_negate.recommend(SELF_NEGATE_GUARD, self.snapshot, recommended_idx, valid_logits)
+
         if not eval_valid:
             v_tp = 0.0
         v_p0 = float(v_tp if tp == 0 else -v_tp)
@@ -720,6 +727,7 @@ class DuelSession:
             "raw_argmax": raw_argmax,
             "adapter_overrode": recommended_idx != raw_argmax,
             "adapter_note": adapter_note,
+            "guard_overrode": guard_overrode,
             "top_candidates": top_candidates,
         }
         if tp == viewer:
@@ -1362,6 +1370,19 @@ class DuelSession:
         self._save_training_record()
         return self.get_state_unlocked()
 
+    def _count_guarded_move(self) -> None:
+        """Called right before the AI plays its recommended move."""
+        if not self.current_eval["guard_overrode"]:
+            return
+        tp = int(self.info["to_play"][0])
+        self.guard_replaced[tp] += 1
+        # no card names: the log may be read while the opponent's hand is still secret
+        print(f"[self-negate-guard] session={self.session_id} step={len(self.action_history)} seat={tp} "
+              f"replaced={self.guard_replaced[tp]}", flush=True)
+
+    def _guard_status(self, viewer: Optional[int] = None) -> Dict[str, Any]:
+        return self_negate.status(SELF_NEGATE_GUARD, self.guard_replaced, viewer)
+
     def ai_step(self, expected_version: Optional[int] = None) -> Dict[str, Any]:
         self.check_state_version(expected_version)
         if self.done:
@@ -1370,6 +1391,7 @@ class DuelSession:
         if self.mode == "match" and self.ctrl[tp] == "human":
             raise PermissionError("対戦モードでは人間の判断をAI代行できません（練習または検討へ切り替えてください）。")
         action_index = int(self.current_eval["recommended_index"])
+        self._count_guarded_move()
         self._handle_branch_before_step(action_index)
         self._record_step_and_advance(action_index, source="ai_assist" if self.ctrl[tp] == "human" else "ai")
         self._sync_active_branch()
@@ -1392,6 +1414,7 @@ class DuelSession:
             if self.ctrl[tp] == "human":
                 break
             action_index = int(self.current_eval["recommended_index"])
+            self._count_guarded_move()
             self._handle_branch_before_step(action_index)
             self._record_step_and_advance(action_index, source="ai")
             steps += 1
@@ -1426,6 +1449,7 @@ class DuelSession:
                 "ctrl1": self.ctrl[1],
                 "use_position_adapter": self.use_position_adapter,
                 "environment_hashes": self._training_env_hashes,
+                **({"self_negate_guard": self._guard_status()} if SELF_NEGATE_GUARD is not None else {}),
                 "finished": bool(self.done),
                 "end_info": self.end_info,
                 "undos": list(getattr(self, "_undos", [])),
@@ -1744,6 +1768,7 @@ class DuelSession:
             "eval_version": EVAL_VERSION,
             "eval_type": EVAL_TYPE_LABEL,
             "environment_hashes": env_hashes,
+            **({"self_negate_guard": self._guard_status()} if SELF_NEGATE_GUARD is not None else {}),
             "action_history": list(cur_branch["action_history"]),
             "actions": actions_detail,
             "end_info": cur_branch["end_info"],
@@ -2074,6 +2099,7 @@ class DuelSession:
             ),
             "reveal_opponent": self.reveal_opponent,
             "use_position_adapter": self.use_position_adapter,
+            "self_negate_guard": self._guard_status(viewer if secret_mode else None),
             "step_count": len(self.action_history),
             "branch_total_steps": total_branch_steps,
             "active_branch_id": self.active_branch_id,

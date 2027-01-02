@@ -22,7 +22,9 @@ from .catalog import (
     validate_match_config,
     verify_startup_diagnostics,
 )
+from . import self_negate
 from .engine import (
+    SELF_NEGATE_GUARD,
     DuelSession,
     ModelPool,
     StateVersionConflict,
@@ -540,7 +542,8 @@ def main():
     diag = verify_startup_diagnostics()
     print(
         f"Startup diagnostics: {diag['deck_count']} decks registered, "
-        f"missing_models={diag['missing_models']}",
+        f"missing_models={diag['missing_models']}, "
+        f"self_negate_guard={self_negate.status(SELF_NEGATE_GUARD)}",
         flush=True,
     )
 

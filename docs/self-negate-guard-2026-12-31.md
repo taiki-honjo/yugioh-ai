@@ -6,7 +6,7 @@
 - テスト: [tests/test_self_negate_guard.py](../tests/test_self_negate_guard.py)
 - 判定の元: [scripts/disruption_audit.py](../scripts/disruption_audit.py)（[監査の報告](disruption-audit-2026-12-30.md)）
 
-状態: 実装と単体検証まで。独立レビュー、実エンジンでの動作確認、勝率への影響の測定は未実施。学習・モデル・アリーナは変更していない。
+状態: 実装と単体検証まで。独立レビュー、実エンジンでの動作確認、勝率への影響の測定は未実施。学習とモデルは変更していない。アリーナには 2027-01-02 に接続した（既定は無効、3 節）。
 
 ## 1. 判定
 
@@ -76,52 +76,26 @@ YGO_SELF_NEGATE_GUARD=learner PASS_ENV="BENCH_WINDOWS BENCH_IMIT ELF_DECKS_DIR Y
 
 ### アリーナ
 
-`duel_arena/` は今回の編集範囲外なので、**未接続**。次の差分で接続できる（この版への `git apply --check` と構文だけ確認した）。
-AI の手と推奨手が変わり、人間の手は制限しない。アリーナでは `learner` と `all` の区別がなく、両席に効く。適用後は、利用状況を確認してからの再起動が要る。
+2027-01-02 に接続した。既定は無効で、起動時の環境変数で有効にする。再起動するまで切り替わらない。
 
-```diff
-diff --git a/duel_arena/engine.py b/duel_arena/engine.py
-index 5262f08..8abddf2 100644
---- a/duel_arena/engine.py
-+++ b/duel_arena/engine.py
-@@ -86,6 +86,12 @@ from ygoai.rl.jax.agent import ModelArgs, RNNAgent  # noqa: E402
- from ygoai.rl.utils import EnvPreprocess  # noqa: E402
- from ygoai.utils import init_ygopro  # noqa: E402
- 
-+# YGO_SELF_NEGATE_GUARD=learner|all: the AI never negates its own chain link for nothing (docs/self-negate-guard-2026-12-31.md)
-+sys.path.append(str(REPO_ROOT / "scripts"))
-+import self_negate_guard  # noqa: E402
-+
-+SELF_NEGATE_GUARD = self_negate_guard.from_env()
-+
- # Load PositionDecision from evaluation/all-deck-position-20261109/code/battle_position.py
- _bp_spec = importlib.util.spec_from_file_location("arena_battle_position", str(BATTLE_POSITION_PY))
- _bp_mod = importlib.util.module_from_spec(_bp_spec)
-@@ -637,6 +643,11 @@ class DuelSession:
-                 adapter_note = self.pos_adapters[tp].events[-1]["reason"]
-             recommended_idx = int(chosen)
- 
-+        if SELF_NEGATE_GUARD is not None and n_legal > 0:
-+            allowed = SELF_NEGATE_GUARD.choose(self.snapshot, recommended_idx, valid_logits)
-+            if allowed != recommended_idx:
-+                recommended_idx, adapter_note = allowed, "自分の発動を無効にする手を避けた"
-+
-         if not eval_valid:
-             v_tp = 0.0
-         v_p0 = float(v_tp if tp == 0 else -v_tp)
-diff --git a/duel_arena/run_arena.sh b/duel_arena/run_arena.sh
-index e7f789d..ad5fe5b 100755
---- a/duel_arena/run_arena.sh
-+++ b/duel_arena/run_arena.sh
-@@ -104,6 +104,7 @@ exec docker run --rm "${TTY_ARGS[@]}" \
-   -e OMP_NUM_THREADS=2 \
-   -e OPENBLAS_NUM_THREADS=2 \
-   -e MALLOC_ARENA_MAX=2 \
-+  -e YGO_SELF_NEGATE_GUARD \
-   -e PYTHONUSERBASE="$USERBASE" \
-   -v "$REPO_ROOT:$REPO_ROOT:ro" \
-   -v "$SCRIPT_DIR:$SCRIPT_DIR:rw" \
+```bash
+YGO_SELF_NEGATE_GUARD=all duel_arena/run_arena.sh
 ```
+
+- 接続は [duel_arena/self_negate.py](../duel_arena/self_negate.py)（判定・選び直し・値の読み方は本体と同じ部品）。`engine.DuelSession._analyze_current_state` が推奨手を決める最後に通す。AI の手（`ai_step`・`run_ai`）も推奨手の表示もここから出る。
+- `learner` と `all` の区別はなく、どちらも両席の AI に効く。人間の手は制限しない。形勢の値と候補の確率も変えない。
+- `/live` の参考評価（`live_analysis.py`）は手を選ばないので対象外。
+- 値の誤り、カード DB の欠如・破損・英語版では、サーバーが起動せずに止まる。
+
+| 確認する場所 | 内容 |
+|---|---|
+| 起動ログ | `SELF_NEGATE_GUARD scope=... cdb=...` と `self_negate_guard={'enabled': ...}` |
+| `/api/state` の `self_negate_guard` | `enabled`・`scope`・`cdb`・`replaced`（席ごとの作動回数）。相手の情報を隠す対局では、相手席の回数は `null` |
+| `/api/state` の `eval.guard_overrode` | その局面の推奨手をガードが変えたか（画面にも注記が出る） |
+| 作動時のログ | `[self-negate-guard] session=... step=... seat=... replaced=...`（カード名は出さない） |
+| リプレイ・学習用の記録 | 有効なときだけ `self_negate_guard` を書く |
+
+作動回数は、AI が実際に打った手だけを数える。巻き戻しでは減らない。リプレイの再生や読み込みでは増えない。
 
 ## 4. 実測
 
@@ -149,7 +123,8 @@ index e7f789d..ad5fe5b 100755
 ## 5. 限界と残る判断
 
 - 勝率への影響は未測定。採用前に、同じ配牌でガードの有無を比べる。
-- 実エンジンを使った学習・評価・アリーナでの動作は未確認。接続点は、偽のエンジンとモデルで 3 か所とも確かめた。
+- 実エンジンを使った学習での動作は未確認。接続点は、偽のエンジンとモデルで確かめた。
+- アリーナは、隔離したコンテナの実エンジンで AI 同士の対局を確かめた（2027-01-02）。無効時は接続前のコードと 8 局 1,789 判断の推奨手・形勢・候補が一致した。有効時は 16 局 2,768 判断で、外す手を一度も打たなかった。稼働中の 8765 への反映は未実施。
 - コストや誘発の利点は見ない。たとえば虹光を墓地へ送って③のサーチを狙う手や、LP を減らすための神の宣告も外す。
 - 不利な自分の強制効果を、あえて自分で無効にする手も外す。
 - `artmage_rl_backend_v2.py` のハッシュが変わるので、`artmage_continuous_v2.py` に登録済みの旧実行は、この版では「code changed after registration」となり再開できない。
@@ -157,7 +132,7 @@ index e7f789d..ad5fe5b 100755
 ## 6. 再現
 
 ```bash
-python3 -m unittest tests/test_self_negate_guard.py tests/test_disruption_audit.py
+python3 -m unittest tests/test_self_negate_guard.py tests/test_arena_self_negate_guard.py tests/test_disruption_audit.py
 ```
 
 接続点の 3 件は numpy と jax が要り、ホスト標準の Python では飛ばされる。次で実行できる。

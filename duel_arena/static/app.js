@@ -637,6 +637,7 @@ function renderEvalPanel(state) {
   if (ev.adapter_overrode && ev.adapter_note) {
     notes.push(`表示形式自動補正により推奨を変更 (${ev.adapter_note})`);
   }
+  if (ev.guard_overrode) notes.push("自分の発動を無効にする手を避けて推奨を変更");
   sub.textContent = notes.join(" / ");
 
   const clickable = canHumanOrReviewAct();
