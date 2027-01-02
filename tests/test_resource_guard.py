@@ -576,7 +576,7 @@ class Worktree(GuardCase):
     EXP = 'experiments/card-expansion-20261119'
     TRACKED = ('scripts/docker/train_container.sh', 'scripts/docker/probe_container.sh', 'scripts/docker/resource_guard.py', 'duel_arena/run_arena.sh')
     TREE = (f'{RUN}/decks/x.ydk', f'{RUN}/code_list.txt', 'experiments/artmage-parallel-20261110/decks/Artmage.ydk', f'{AREA}/code/artmage_pins.py',
-            f'{AREA}/code/artmage_entry.py', f'{AREA}/code/compat/x.py', 'assets/deck/engine-decks-20261215/x.ydk', 'assets/deck/engine-decks-20261208/x.ydk',
+            f'{AREA}/code/artmage_entry.py', f'{AREA}/code/compat/x.py', 'assets/deck/engine-decks-20261215/x.ydk', 'assets/deck/engine-decks-20261208/x.ydk', 'assets/deck/engine-decks-20270102/x.ydk',
             'assets/deck/opponents-20261128/Artmage.ydk', 'references/x.md', 'duel_arena/card_data/manifest.json')
     ASSETS = (f'{AREA}/runtime/agent/ygoenv/ygoenv/ygopro/{SO}', f'{AREA}/runtime/agent/assets/locale/x', f'{AREA}/runtime/card-scripts/c1.lua',
               f'{EXP}/runtime-overlay/locale/ja/cards.cdb', f'{EXP}/runtime-overlay/card-scripts/c1.lua', f'{EXP}/vocab/code_list-all.txt',

@@ -405,8 +405,13 @@ def find_cdb(explicit: Optional[str]) -> Optional[Path]:
             raise ShareError(f'cards.cdb がありません: {path}')
         return path
     for p in (os.environ.get('YGO_CDB'), REPO / CDB, ASSETS / CDB):
-        if p and Path(p).is_file() and Path(p).stat().st_size:
-            return Path(p)
+        if not p:
+            continue
+        try:
+            if Path(p).is_file() and Path(p).stat().st_size:
+                return Path(p)
+        except PermissionError:
+            continue
     return None
 
 

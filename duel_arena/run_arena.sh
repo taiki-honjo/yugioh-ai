@@ -82,7 +82,9 @@ DECKS_DIR="$REPO_ROOT/experiments/meta-opponents-20261107/run-20261107-224631/de
 # 2026-12-11 (user 「s130採用で」, adopted Dracotail s0130 plays the Mixia list): the folder is assets/deck/engine-decks-20261208
 # instead (same 6 files except BrandedDracotail.ydk = opponents-20261208, as code/docker-mixia.sh in training).
 # Before: experiments/lddm-ai-20261205/engine-decks (run_arena.sh.before-dracotail-s0130-20261211.snapshot).
-EXTRA_MOUNTS+=(-v "$REPO_ROOT/assets/deck/engine-decks-20261208:$DECKS_DIR:ro")
+# 2027-01-02 (user 「3番も行って欲しい」, adopted Yummy Map40B R9b 3+1 s0050): the folder is assets/deck/engine-decks-20270102
+# (same 6 files as engine-decks-20261208 plus Map40B.ydk).
+EXTRA_MOUNTS+=(-v "$REPO_ROOT/assets/deck/engine-decks-20270102:$DECKS_DIR:ro")
 if [ -d "/home/ubuntu/.local/opt/ygo-ai-univ" ]; then
   EXTRA_MOUNTS+=(-v "/home/ubuntu/.local/opt/ygo-ai-univ:/home/ubuntu/.local/opt/ygo-ai-univ:ro")
 fi
